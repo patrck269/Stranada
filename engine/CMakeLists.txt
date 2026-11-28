@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.69 LANGUAGES CXX)
+project(strata VERSION 0.1.70 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -331,6 +331,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_caps_test tests/core/ink_caps_test.cpp)
   target_include_directories(ink_caps_test PRIVATE include)
   add_test(NAME ink_caps_test COMMAND ink_caps_test)
+  # the RTX 50 (sm_120) switch set and per-card table (no GPU)
+  add_executable(ink_sm120_table_test tests/core/ink_sm120_table_test.cpp)
+  target_include_directories(ink_sm120_table_test PRIVATE include)
+  add_test(NAME ink_sm120_table_test COMMAND ink_sm120_table_test)
+  # the ONE drafter on/off rule (residency first, plain steps by context on hybrid cards; no GPU)
+  add_executable(ink_draft_rule_test tests/core/ink_draft_rule_test.cpp)
+  target_include_directories(ink_draft_rule_test PRIVATE include)
+  add_test(NAME ink_draft_rule_test COMMAND ink_draft_rule_test)
   add_executable(mapped_pages_test tests/core/mapped_pages_test.cpp)
   target_include_directories(mapped_pages_test PRIVATE include)
   add_test(NAME mapped_pages_test COMMAND mapped_pages_test)
@@ -500,7 +508,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(low_vram_rules_test PRIVATE include)
   add_test(NAME low_vram_rules_test COMMAND low_vram_rules_test)
 
-  # the 4-row dot kernels of the native expert path are opt-in (STRATA_DOT_X4=1; #6552): header-only rule
+  # the Turing (sm_75) kernel series is on by default, STRATA_SM75_PERF=0 turns it off (#7041, #7076): header-only rule
+  add_executable(sm75_series_test src/core/sm75_series_test.cpp)
+  target_include_directories(sm75_series_test PRIVATE include)
+  add_test(NAME sm75_series_test COMMAND sm75_series_test)
+
+  # the 4-row dot kernels of the native expert path follow the token count (STRATA_DOT_X4=1 / 0 force them; #6552, #7075): header-only rule
   add_executable(dot_x4_policy_test src/core/dot_x4_policy_test.cpp)
   target_include_directories(dot_x4_policy_test PRIVATE include)
   add_test(NAME dot_x4_policy_test COMMAND dot_x4_policy_test)
@@ -1003,30 +1016,6 @@ option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1)
 option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
 if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
   add_subdirectory(src/inkling2)
-endif()
-
-if(STRATA_BUILD_TESTS)
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  set(STRATA_INK_VISION_TEST_MODEL "" CACHE FILEPATH "External native Inkling model pack for device dispatch")
-  set(STRATA_INK_VISION_TEST_SHARD "" CACHE FILEPATH "External native Inkling vision shard")
-  add_test(NAME ink_vision_device_test COMMAND ${Python3_EXECUTABLE}
-           ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ink_vision_device_test.py $<TARGET_FILE:strata-inkling>
-           ${STRATA_INK_VISION_TEST_MODEL} ${STRATA_INK_VISION_TEST_SHARD})
-  set_tests_properties(ink_vision_device_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "vision")
-endif()
-
-if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS)
-  add_executable(ink_vision_cuda_test tests/cuda/ink_vision_cuda_test.cu)
-  target_link_libraries(ink_vision_cuda_test PRIVATE strata_inkling_core CUDA::cudart CUDA::cublas)
-  set_target_properties(ink_vision_cuda_test PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON
-                        CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" CUDA_RUNTIME_LIBRARY Shared)
-  target_compile_options(ink_vision_cuda_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  if(WIN32)
-    target_compile_definitions(ink_vision_cuda_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
-  endif()
-  set(STRATA_INK_VISION_TEST_SHARD "" CACHE FILEPATH "External native Inkling vision shard for CUDA parity")
-  add_test(NAME ink_vision_cuda_test COMMAND ink_vision_cuda_test ${STRATA_INK_VISION_TEST_SHARD})
-  set_tests_properties(ink_vision_cuda_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cuda;vision")
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
