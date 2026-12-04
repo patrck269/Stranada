@@ -15,6 +15,8 @@ MODEL = r"M:\Strata-data\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-0
 MMPROJ = r"M:\Strata-data\models\qwen4-35b-a3b\mmproj-BF16.gguf"
 # The GGUF's own template plus effort aliases (medium -> high, max -> xhigh, none/minimal -> off).
 CHAT_TEMPLATE = r"M:\Strata-data\models\qwen4-35b-a3b\chat_template.jinja"
+# pythonw has no stdout, so llama-server's own log goes to a file (flash attention, MTP draft, buffers).
+LOG = r"M:\Strata\terminal\llama-qwen4-35b.log"
 
 
 class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
@@ -99,6 +101,7 @@ def main():
         "--chat-template-file", CHAT_TEMPLATE,
         "--host", "127.0.0.1",
         "--port", sys.argv[1],
+        "--log-file", LOG,
     ]
     proc = subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW)
     bind_kill_on_close(proc)
