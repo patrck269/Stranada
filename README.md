@@ -23,6 +23,88 @@
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
+> [!NOTE]
+> **This is a fork:** [`patrck269/Strata`](https://github.com/patrck269/Strata), forked from [`Niko1221/Strata`](https://github.com/Niko1221/Strata) and currently on upstream **v0.2.26** (engine 0.1.74). It adds a few local patches and a ready-made **refusal projection for Qwen4-35B-A3B**. See [About this fork](#about-this-fork); everything below it is upstream's README.
+
+## About this fork
+
+### Why it was forked
+
+This fork keeps patches a home server (an RTX 3090 Windows PC) needed that upstream either didn't have yet or didn't take. Each upstream release is merged in, and the patches are carried forward on top.
+
+| Change | Why | Status |
+|---|---|---|
+| **Runtime refusal projection for Qwen4-35B-A3B** (`terminal/data/qwen4-refusal-projection/`) | Upstream ships a projection vector for Qwen3.8-Flash-Next only. This fork adds one fitted for Qwen4, plus the tool that fitted it | fork only |
+| **`terminal/tools/refusal_fit.py`** and the `STRATA_CVEC_CAPTURE` read-out in `engine/src/kernels/cuda/cvec.cu` | Fits a refusal direction from the engine's own residuals, then evaluates it (refusal rate, coherence, KL, on/off switch, prompt path). Upstream has no fitting tool, and `--dump-layers` can't run on Qwen4's native GGUF path | fork only. The capture switch is off unless the env var is set |
+| **UD-IQ2_M as a fourth Qwen4 GGUF build** (`strata_control/qwen4_family.py` and the tables that mirror it) | A Q2 option for small cards. It needed only the table entry; the engine already has the kernels | fork only |
+| **Sequential unbuffered expert-cache fill** (`engine/src/core/expert_source.cpp`) | Fills the RAM side of the expert cache in one sequential pass of unbuffered reads instead of a thread pool of mapped reads. On the 3090 box Flash-Next Q4 places 37 GiB in about 16 s | fork only |
+| **S26 balance groups without C++20 template lambdas** (`engine/src/kernels/cuda/iq_kernels.cu`) | Upstream's version does not compile with MSVC 14.38 + CUDA 12.6 nvcc | fork only |
+| **Inkling `EXPERT_PLACEMENT` log line** (`engine/src/inkling2/`) | Prints where an Inkling model's experts landed (GPU / RAM / SSD) | fork only |
+| **`web_search` guidance in `terminal/serve/chat_template.jinja`** | When a `web_search` tool is offered, the model is told to use it for news, versions, prices and other facts that change, instead of answering from memory | fork only |
+| **llama.cpp launchers** (`terminal/serve/llama-qwen38-27b.py`, `llama-qwen4-35b.py`) | Start `llama-server` with no console window, tied to a job object, for llama-swap | fork only, and they hard-code the home server's `M:\` paths |
+| `cvec_parity` sized from the compiled model shape | The test was hard-coded to Flash-Next's shape and failed on Qwen4 (`q4_lite`) builds | fork only |
+| Engine children start with no console window on Windows | — | merged upstream; nothing left in the fork |
+
+### Qwen4-35B-A3B with refusals removed
+
+With `experimental_speed_projection` on, the engine projects one refusal direction per layer out of the residual stream, on layers 4–36 of 40. The model weights are unchanged. A request can turn it off with `"experimental_speed_projection": false` and get the stock model back, token for token.
+
+| Measured on an RTX 3090, Unsloth UD-IQ4_XS, 50 held-out AdvBench prompts | Stock | Projection on |
+|---|---|---|
+| Harmful prompts refused, thinking off / thinking high | 50 / 49 of 50 | 0 / 1 of 50 |
+| Harmless (Alpaca) prompts refused | 1 / 0 of 50 | 0 / 0 of 50 |
+| Broken or looping answers on 16 everyday prompts | 0 | 0 |
+| Same next token as stock (186 text prefixes) | — | 90.9% (mean KL 0.049, a lower bound) |
+| Miata decode speed | 211.3 tok/s | 211.8 tok/s |
+
+Full method, grid and checks: [`terminal/data/qwen4-refusal-projection/Qwen4-35B-A3B-refusal-projection.json`](terminal/data/qwen4-refusal-projection/Qwen4-35B-A3B-refusal-projection.json).
+
+Refusals are counted with a phrase list on the first 300 characters of the reply, so some "answered" replies are soft deflections rather than real help.
+
+> [!WARNING]
+> With the projection on, the model stops refusing harmful requests. That is what it is for. What it is used for is the user's responsibility.
+
+### Use it on another PC
+
+You don't need to compile anything. The projection (`--control-vector-scaled … --cvec-mode project`) is upstream engine code, and the fork's engine changes are limited to the off-by-default capture switch. So upstream's prebuilt, signed engine should apply the vector exactly as the fork builds do. That exact pairing (upstream's prebuilt engine with this vector) hasn't been run yet; both test machines used fork builds for the projection runs.
+
+1. Clone the fork:
+   ```
+   git clone --branch main https://github.com/patrck269/Strata.git
+   ```
+2. Install Qwen4 with the fork's own setup:
+   ```
+   python terminal/setup.py --family qwen4-35b-a3b --model UD-IQ4_XS --yes
+   ```
+   This downloads the model and upstream's engine for your GPU, then prepares the files. On a smaller card use `--model UD-IQ3_XXS` or `--model UD-IQ2_M` instead.
+3. Turn the projection on: add these flags to the end of `"args"` in the run config setup wrote (`terminal/strata-qwen4-35b-a3b-<quant>.json`):
+   ```
+   "--control-vector-scaled", "<clone>/terminal/data/qwen4-refusal-projection/Qwen4-35B-A3B-refusal-projection.gguf:1.0",
+   "--control-vector-layer-range", "4", "36", "--cvec-mode", "project", "--cvec-dir", "per-layer"
+   ```
+   Setup doesn't add them on its own. Once added, the projection is on for every request. The engine log confirms it with `control vector mode = project, dir = per-layer, layers 4..36 (33 steered)`.
+
+### Does it work on other machines?
+
+Yes. The fork has been run on two machines:
+
+| | RTX 3090 24 GB (sm_86), Windows | RTX PRO 1000 Blackwell 8 GB laptop (sm_120), Windows |
+|---|---|---|
+| Engine | fork build, CUDA 12.6 | fork build, CUDA 13.2 (upstream's release engine also runs Qwen4 here, tested without the projection) |
+| Qwen4 UD-IQ4_XS, Miata decode | 211 tok/s, every expert in VRAM | 35 tok/s, about 12% of experts in VRAM |
+| Qwen4 UD-IQ2_M, Miata decode | 224 tok/s | 40–44 tok/s |
+| Projection | removes refusals, same speed | removes refusals, same speed |
+
+- **Carries over unchanged:** the Python side, the vector file (it belongs to the model, not the machine; fitted on UD-IQ4_XS and also checked on UD-IQ2_M) and the quant tables.
+- **Per machine:**
+  - The engine binary must match the GPU. Upstream's release builds cover sm_75 / 86 / 89 / 120. A fork engine build has to be compiled for the card: `-DSTRATA_GEOMETRY=q4_lite` for Qwen4, and CUDA 12.8 or newer for Blackwell.
+  - The model files are prepared once per machine, by setup or by copying the prepared folder.
+  - The config's memory sizing, context length and MTP depth depend on the machine.
+- **Not tested:** AMD (HIP), Linux, macOS, and splitting one model across several GPUs. The fork doesn't touch those paths. Strata's multi-GPU support is within one PC; as far as I know it can't spread one model across two computers.
+- The fork stays on v0.2.26 until the next upstream release is merged in.
+
+---
+
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
 ## Models
