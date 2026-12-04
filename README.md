@@ -24,7 +24,7 @@
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
 > [!NOTE]
-> **This is a fork:** [`patrck269/Strata`](https://github.com/patrck269/Strata), forked from [`Niko1221/Strata`](https://github.com/Niko1221/Strata) and currently on upstream **v0.2.26** (engine 0.1.74). It adds a few local patches and a ready-made **refusal projection for Qwen4-35B-A3B**. See [About this fork](#about-this-fork); everything below it is upstream's README.
+> **This is Stranada, a fork of Strata:** [`patrck269/Stranada`](https://github.com/patrck269/Stranada), forked from [`Niko1221/Strata`](https://github.com/Niko1221/Strata) and currently on upstream **v0.2.26** (engine 0.1.74). It adds a few local patches and a ready-made **refusal projection for Qwen4-35B-A3B**. See [About this fork](#about-this-fork); everything below it is upstream's README. Inside the code, the program is still called Strata.
 
 ## About this fork
 
@@ -70,7 +70,7 @@ You don't need to compile anything. The projection (`--control-vector-scaled …
 
 1. Clone the fork:
    ```
-   git clone --branch main https://github.com/patrck269/Strata.git
+   git clone --branch main https://github.com/patrck269/Stranada.git
    ```
 2. Install Qwen4 with the fork's own setup:
    ```
