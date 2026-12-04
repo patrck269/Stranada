@@ -155,6 +155,9 @@
   "miata_decode_proj_on": 211.8,
   "miata_decode_stock": 211.3
  },
- "fork_commit": null,
+ "fork_commit": {
+  "fit_tool": "e442a3a60",
+  "engine_accepted_on": "05285222b (runtime\\cuda12-q4lite, q4_lite build)"
+ },
  "date": "2026-12-04"
 }
