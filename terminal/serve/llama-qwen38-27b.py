@@ -87,8 +87,11 @@ def main():
         "-np", "2",
         "--no-kv-unified",
         "--fit", "off",
+        # 2048-token physical batch: prompt reading 1,386 -> 1,484 tok/s at 16K for ~0.9 GiB more VRAM (A/B 2026-11-28).
+        "-ub", "2048",
         "--spec-type", "draft-mtp",
-        "--spec-draft-n-max", "2",
+        # MTP depth 3 (was 2): +10% greedy, +5-7% sampled single-request, 2-slot aggregate equal or better (A/B 2026-11-28).
+        "--spec-draft-n-max", "3",
         "--jinja",
         "--chat-template-file", CHAT_TEMPLATE,
         "--host", "127.0.0.1",
