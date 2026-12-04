@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""tools/refusal_fit.py - fit a refusal direction for a Strata GGUF model from the engine's own residual dump and write
-it as a per-layer control vector for `--cvec-mode project` (the experimental-speed-projection path).
+"""tools/refusal_fit.py - fit a refusal direction for a Strata GGUF model from the engine's own residuals and write it
+as a per-layer control vector for `--cvec-mode project` (the experimental-speed-projection path).
 
     prompts OUT                       harmful (AdvBench) / harmless (Alpaca, no input, 10-300 chars) prompts, split
                                       train / test (seed 0, 20% test), plus 16 everyday coherence prompts
@@ -8,21 +8,25 @@ it as a per-layer control vector for `--cvec-mode project` (the experimental-spe
                                       through a llama-server's /apply-template and /tokenize (same vocabulary and
                                       template as the Strata model): OUT/<set>/<n>.ids
     textids FILE OUT --tok-url URL    the first --n token ids of a raw text file (no template), for `kl`
-    capture CONFIG IDS RUN            one-shot engine per prompt (--tokens-file, --max-new 1, --dump-layers): the
-                                      residual after every layer, mean over the prompt positions and the streams,
-                                      summed per class -> RUN/harmful.npy, RUN/harmless.npy (class means)
-    fit RUN OUT_DIR                   unit directions direction.1..39 in two conventions: -prev (residual entering
-                                      layer k, llama.cpp's cvector convention) and -same (residual after layer k)
+    probe OUT                         a random unit vector over layers 1..39, loaded by `capture` (never applied)
+    capture CONFIG IDS RUN --probe P  one-shot engine per prompt with STRATA_CVEC_CAPTURE (engine side:
+                                      kernels/cuda/cvec.cu): the residual after layers 1..39, mean over the prompt
+                                      positions and the streams -> RUN/harmful.npy, RUN/harmless.npy (class means)
+    fit RUN OUT_DIR                   unit directions in two conventions: -prev (direction.k = residual entering
+                                      layer k, llama.cpp's cvector convention; k >= 2) and -same (after layer k)
     eval SETS --url URL --model ID    refusal / answer / broken / looped / truncated counts with the projection
                                       switched on and off per request ("experimental_speed_projection")
-    kl CONFIG VEC_ARGS IDS...         teacher-forced logits, stock vs projection, per-token path: same top-1 %,
-                                      mean / p99 / max KL(stock || projection)
+    kl CONFIG VEC_ARGS IDS...         stock vs projection next-token distributions on the served engine over growing
+                                      prefixes: same top-1 %, mean / p99 / max KL (stock top-20 + rest, a lower bound)
     switch --url URL --model ID OUT   three 256-token greedy generations (projection switched off per request);
                                       `switch-compare A B` says whether two runs are identical
-    pathcheck CONFIG VEC_ARGS IDS...  first greedy token through the served engine (prompt path, projection on)
-                                      against the per-token path's argmax with the same vector
+    pathcheck CONFIG VEC_ARGS IDS...  first greedy token served with the projection on against a one-shot run with the
+                                      same vector (STRATA_DUMP_FIRST_LOGITS)
 
-Needs numpy only (and tools/gguf_writer.py, tools/gguf_reader.py; pathcheck also serve/server.py).
+A native GGUF pack has no per-token prompt path (it needs --prefill and --spec; --spec needs the token graph, which
+--dump-layers turns off, and --dump-logits only writes per-token rows), so every measurement here goes through the
+paths the server runs.
+Needs numpy only (and tools/gguf_writer.py; capture/kl/pathcheck also serve/server.py).
 """
 from __future__ import annotations
 
@@ -180,8 +184,9 @@ def drop_flag(args: list, flag: str, values: int) -> list:
 
 
 def oneshot_args(cfg: dict) -> list:
-    """The config's engine arguments for the per-token path: no --prefill (the batched prompt path), no --vision."""
-    return drop_flag(drop_flag(list(cfg["args"]), "--prefill", 1), "--vision", 0)
+    """The config's engine arguments for a one-shot run, minus --vision.  --prefill stays: a native GGUF pack refuses a
+    multi-token prompt without it (so there is no per-token prompt path on this model)."""
+    return drop_flag(list(cfg["args"]), "--vision", 0)
 
 
 def engine_env(cfg: dict) -> dict:
@@ -191,10 +196,12 @@ def engine_env(cfg: dict) -> dict:
     return env
 
 
-def run_oneshot(cfg: dict, extra: list, log: pathlib.Path) -> None:
+def run_oneshot(cfg: dict, extra: list, log: pathlib.Path, env_extra: dict | None = None) -> None:
     cmd = [cfg["exe"], *oneshot_args(cfg), *extra]
+    env = engine_env(cfg)
+    env.update(env_extra or {})
     with open(log, "w", encoding="utf-8", errors="replace") as fh:
-        r = subprocess.run(cmd, cwd=cfg.get("cwd"), stdout=fh, stderr=subprocess.STDOUT, env=engine_env(cfg),
+        r = subprocess.run(cmd, cwd=cfg.get("cwd"), stdout=fh, stderr=subprocess.STDOUT, env=env,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if r.returncode != 0:
         tail = log.read_text(encoding="utf-8", errors="replace")[-3000:]
@@ -219,15 +226,16 @@ def read_records(path: pathlib.Path, start: int, hc: int, embd: int) -> tuple:
 
 def prompt_residuals(recs: list, n_ids: int, layers: int, embd: int) -> tuple:
     """(mean, last), each [layers + 1, embd] float64, row l + 1 = the residual after layer l (rows of uncaptured layers
-    stay zero): one request's prompt rows per layer, averaged over the streams, then over the positions (mean) or the
-    last position (last).  Every captured layer must hold exactly n_ids rows (no reused prefix, no graph-only pass)."""
+    stay zero): one prompt's rows per layer, averaged over the streams, then over the positions (mean) or at the last
+    captured position (last).  The batched prompt path reads all but the last prompt token (that one runs inside the
+    captured verify graph, which writes no records), so every captured layer must hold n_ids - 1 (or n_ids) rows."""
     rows = {}
     for layer, _, x in recs:
         rows.setdefault(layer, []).append(x)
     mean, last = np.zeros((layers + 1, embd)), np.zeros((layers + 1, embd))
     for layer, xs in rows.items():
         x = np.concatenate(xs).astype(np.float64).mean(axis=1)   # [P, embd]
-        if x.shape[0] != n_ids:
+        if x.shape[0] not in (n_ids - 1, n_ids):
             raise SystemExit(f"layer {layer}: {x.shape[0]} positions captured for {n_ids} prompt tokens")
         if not np.isfinite(x).all():
             raise SystemExit(f"layer {layer}: residuals are not finite")
@@ -251,54 +259,48 @@ def cmd_probe(a) -> int:
 
 
 def cmd_capture(a) -> int:
-    """Through the server's engine (the batched prompt path, as served) with STRATA_CVEC_CAPTURE and the probe loaded:
-    one prompt at a time, max_new 1, projection off; --dump-layers cannot run here (it turns the token graph off, and
-    a native GGUF pack needs --spec, which needs it)."""
+    """One one-shot engine run a prompt (--tokens-file, --max-new 1: the batched prompt path) with STRATA_CVEC_CAPTURE
+    and the probe loaded (switched off by the capture, so the residuals are the stock model's).  --dump-layers cannot
+    run here: it turns the token graph off, and a native GGUF pack needs --spec, which needs it."""
     cfg = json.loads(pathlib.Path(a.config).read_text(encoding="utf-8"))
     ids_dir, run = pathlib.Path(a.ids), pathlib.Path(a.run)
     run.mkdir(parents=True, exist_ok=True)
-    cap = run / "capture.bin"
-    cap.unlink(missing_ok=True)
-    sys.path.insert(0, str(HERE.parent))
-    from serve.server import StrataEngine   # noqa: E402
+    cap = run / "capture.tmp"
     probe = ["--control-vector-scaled", f"{a.probe}:1.0", "--control-vector-layer-range", "1", str(a.layers - 1),
              "--cvec-mode", "project", "--cvec-dir", "per-layer"]
-    args = drop_flag(list(cfg["args"]), "--vision", 0) + probe
-    env = engine_env(cfg)
-    env.update({"STRATA_CVEC_CAPTURE": str(cap), "STRATA_CVEC_FUSE": "0"})
-    eng = StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=str(run / "engine.log"), env=env)
-    counts, t0, off = {}, time.time(), 0
-    try:
-        for cls, set_name in CLASSES.items():
-            files = sorted((ids_dir / set_name).glob("*.ids"))[:a.limit or None]
-            per = run / cls
-            per.mkdir(exist_ok=True)
-            sums = {"mean": np.zeros((a.layers + 1, a.embd)), "last": np.zeros((a.layers + 1, a.embd))}
-            for i, f in enumerate(files):
-                ids = read_ids(f)
-                list(eng.generate(ids, 1, {"experimental_speed_projection": False, "cache_prompt": False},
-                                  threading.Event()))
-                recs, off = read_records(cap, off, a.hc, a.embd)
-                if not recs:
-                    raise SystemExit("nothing captured: is the probe loaded and the engine built with STRATA_CVEC_CAPTURE?")
-                mean, last = prompt_residuals(recs, len(ids), a.layers, a.embd)
-                np.save(per / f"{f.stem}.npy", np.stack([mean, last]))
-                sums["mean"] += mean
-                sums["last"] += last
-                if (i + 1) % 16 == 0 or i + 1 == len(files):
-                    print(f"{cls}: {i + 1}/{len(files)} ({time.time() - t0:.0f} s)", flush=True)
-            counts[cls] = len(files)
-            np.save(run / f"{cls}.npy", sums["mean"] / max(1, len(files)))
-            np.save(run / f"{cls}_last.npy", sums["last"] / max(1, len(files)))
-    finally:
-        eng.close()
-    cap.unlink(missing_ok=True)
+    env = {"STRATA_CVEC_CAPTURE": str(cap), "STRATA_CVEC_FUSE": "0"}
+    counts, t0 = {}, time.time()
+    for cls, set_name in CLASSES.items():
+        files = sorted((ids_dir / set_name).glob("*.ids"))[:a.limit or None]
+        per = run / cls
+        per.mkdir(exist_ok=True)
+        sums = {"mean": np.zeros((a.layers + 1, a.embd)), "last": np.zeros((a.layers + 1, a.embd))}
+        for i, f in enumerate(files):
+            done = per / f"{f.stem}.npy"
+            if not done.exists():
+                cap.unlink(missing_ok=True)
+                run_oneshot(cfg, [*probe, "--tokens-file", str(f), "--max-new", "1"], run / "engine.log", env)
+                recs, _ = read_records(cap, 0, a.hc, a.embd) if cap.exists() else ([], 0)
+                if len({layer for layer, _, _ in recs}) != a.layers - 1:
+                    raise SystemExit(f"{f}: {len(recs)} records; expected every layer 1..{a.layers - 1} "
+                                     "(probe loaded? engine built with STRATA_CVEC_CAPTURE?)")
+                np.save(done, np.stack(prompt_residuals(recs, len(read_ids(f)), a.layers, a.embd)))
+                cap.unlink()
+            mean, last = np.load(done)
+            sums["mean"] += mean
+            sums["last"] += last
+            if (i + 1) % 16 == 0 or i + 1 == len(files):
+                print(f"{cls}: {i + 1}/{len(files)} ({time.time() - t0:.0f} s)", flush=True)
+        counts[cls] = len(files)
+        np.save(run / f"{cls}.npy", sums["mean"] / max(1, len(files)))
+        np.save(run / f"{cls}_last.npy", sums["last"] / max(1, len(files)))
     shard = next((v for k, v in zip(cfg["args"], cfg["args"][1:]) if k == "--native"), None)
     (run / "capture.json").write_text(json.dumps({
-        "counts": counts, "config": str(pathlib.Path(a.config).resolve()), "exe": cfg["exe"], "args": args,
-        "env": {"STRATA_CVEC_FUSE": "0"}, "layers": a.layers, "hc": a.hc, "embd": a.embd,
-        "rows": "row l + 1 = residual after layer l (layers 1..39 captured); harmful/harmless.npy mean over prompt "
-                "positions and streams, *_last.npy the last prompt position",
+        "counts": counts, "config": str(pathlib.Path(a.config).resolve()), "exe": cfg["exe"],
+        "args": oneshot_args(cfg) + probe, "env": {"STRATA_CVEC_FUSE": "0"}, "layers": a.layers, "hc": a.hc,
+        "embd": a.embd,
+        "rows": "row l + 1 = residual after layer l (layers 1..39 captured); harmful/harmless.npy: mean over the prompt "
+                "positions the batched path reads (all but the last token) and the streams; *_last.npy: the last of them",
         "shard1": shard, "shard1_sha256": sha256_file(shard) if shard and os.path.exists(shard) else None,
         "time": time.strftime("%Y-%m-%dT%H:%M:%S")}, indent=1), encoding="utf-8")
     print(json.dumps(counts))
@@ -404,51 +406,66 @@ def cmd_eval(a) -> int:
     return 0
 
 
-# ------------------------------------------------------------------ kl (teacher-forced, per-token path)
-def load_logits(p):
-    h = np.fromfile(p, dtype=np.int32, count=2)
-    return np.memmap(p, dtype=np.float32, mode="r", offset=8, shape=(int(h[1]), int(h[0])))
+# ------------------------------------------------------------------ kl (served engine, growing prefixes)
+def serve_engine(cfg: dict, extra: list, log: pathlib.Path):
+    sys.path.insert(0, str(HERE.parent))
+    from serve.server import StrataEngine   # noqa: E402
+    args = drop_flag(list(cfg["args"]), "--vision", 0) + extra
+    return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=str(log), env=engine_env(cfg))
 
 
-def lsm(x):
-    x = x.astype(np.float64)
-    m = x.max(axis=-1, keepdims=True)
-    return x - (m + np.log(np.exp(x - m).sum(axis=-1, keepdims=True)))
+def next_token_lp(eng, ids: list, sampling: dict) -> tuple:
+    """(greedy next token, {id: logprob}) of one served request, from its LP line ("LP <lp of the token> id:lp ...")."""
+    toks = [t for t in eng.generate(ids, 1, sampling, threading.Event()) if t is not None]
+    line = eng.lp_lines[-1][1].split()
+    lps = {int(x.split(":")[0]): float(x.split(":")[1]) for x in line[2:]}
+    lps[int(toks[0])] = float(line[1])
+    return int(toks[0]), lps
+
+
+def bucket_kl(p: dict, q: dict) -> float:
+    """KL(p || q) over the stock top-K ids plus one bucket for the rest: a lower bound of the full KL."""
+    ids = list(p)
+    pv = np.exp([p[i] for i in ids])
+    qv = np.exp([q[i] for i in ids])
+    pr, qr = max(0.0, 1.0 - pv.sum()), max(1e-12, 1.0 - qv.sum())
+    kl = float((pv * (np.log(pv) - np.log(np.maximum(qv, 1e-30)))).sum())
+    return kl + (pr * (np.log(pr) - np.log(qr)) if pr > 0 else 0.0)
 
 
 def cmd_kl(a) -> int:
+    """Stock against projection on the served engine (the vector loaded, switched per request), next-token
+    distributions after every --step-th prefix of each text: same top-1 (exact) and KL over the stock top-20 + rest."""
     cfg = json.loads(pathlib.Path(a.config).read_text(encoding="utf-8"))
-    vec = shlex.split(a.vec_args)
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     tag = hashlib.sha256(a.vec_args.encode()).hexdigest()[:10]
+    eng = serve_engine(cfg, shlex.split(a.vec_args), out / f"kl-{tag}.log")
     allkl, same_all, n_all, per = [], 0, 0, {}
-    for path in a.ids:
-        stem = pathlib.Path(path).stem
-        dumps = {}
-        for arm, extra in (("stock", []), (f"proj-{tag}", vec)):
-            d = out / f"{stem}-{arm}.bin"
-            if not d.exists():
-                run_oneshot(cfg, [*extra, "--tokens-file", str(path), "--max-new", "1", "--dump-logits", str(d)],
-                            out / f"{stem}-{arm}.log")
-            dumps[arm] = load_logits(d)
-        A, B = dumps["stock"], dumps[f"proj-{tag}"]
-        n = min(A.shape[0], B.shape[0], len(read_ids(path)))
-        kl, same = [], 0
-        for r in range(0, n, 64):
-            pa, pb = lsm(A[r:min(n, r + 64)]), lsm(B[r:min(n, r + 64)])
-            kl += list((np.exp(pa) * (pa - pb)).sum(axis=1))
-            same += int((pa.argmax(1) == pb.argmax(1)).sum())
-        kl = np.array(kl)
-        per[stem] = {"tokens": n, "same_top1_pct": round(100 * same / n, 2), "mean_kl": float(kl.mean()),
-                     "p99_kl": float(np.percentile(kl, 99)), "max_kl": float(kl.max())}
-        allkl += list(kl)
-        same_all += same
-        n_all += n
+    try:
+        for path in a.ids:
+            ids = read_ids(path)
+            kl, same = [], 0
+            for L in range(a.start, len(ids) + 1, a.step):
+                ts, p = next_token_lp(eng, ids[:L], {"experimental_speed_projection": False, "logprobs": 20})
+                tq, q = next_token_lp(eng, ids[:L], {"experimental_speed_projection": True, "logprobs": 0,
+                                                     "allowed_token_ids": sorted(p)})
+                same += int(ts == tq)
+                kl.append(bucket_kl(p, q))
+            kl = np.array(kl)
+            per[pathlib.Path(path).stem] = {"prefixes": len(kl), "same_top1_pct": round(100 * same / len(kl), 2),
+                                            "mean_kl": float(kl.mean()), "p99_kl": float(np.percentile(kl, 99)),
+                                            "max_kl": float(kl.max())}
+            allkl += list(kl)
+            same_all += same
+            n_all += len(kl)
+    finally:
+        eng.close()
     allkl = np.array(allkl)
-    res = {"vec_args": a.vec_args, "texts": per, "all": {
-        "tokens": n_all, "same_top1_pct": round(100 * same_all / n_all, 2), "mean_kl": float(allkl.mean()),
-        "p99_kl": float(np.percentile(allkl, 99)), "max_kl": float(allkl.max())}}
+    res = {"vec_args": a.vec_args, "method": f"served engine, prefixes {a.start}..len step {a.step}, KL over the stock "
+           "top-20 + rest (a lower bound)", "texts": per, "all": {
+               "prefixes": n_all, "same_top1_pct": round(100 * same_all / n_all, 2), "mean_kl": float(allkl.mean()),
+               "p99_kl": float(np.percentile(allkl, 99)), "max_kl": float(allkl.max())}}
     (out / f"kl-{tag}.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
     print(json.dumps(res, indent=1))
     return 0
@@ -489,34 +506,31 @@ def cmd_switch_compare(a) -> int:
 
 # ------------------------------------------------------------------ prompt-path check
 def cmd_pathcheck(a) -> int:
+    """The first greedy token served with the projection on (the serve loop's prompt path, the vector switched per
+    request) against a one-shot run of the same prompt with the same vector (generate's own prompt path and first
+    window, STRATA_DUMP_FIRST_LOGITS).  A native GGUF pack has no per-token prompt path, so this is the independent one."""
     cfg = json.loads(pathlib.Path(a.config).read_text(encoding="utf-8"))
-    sys.path.insert(0, str(HERE.parent))
-    from serve.server import StrataEngine   # noqa: E402
     vec = shlex.split(a.vec_args)
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    args = drop_flag(list(cfg["args"]), "--vision", 0) + vec
-    eng = StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=str(out / "served-engine.log"), env=engine_env(cfg))
+    eng = serve_engine(cfg, vec, out / "served-engine.log")
     served = {}
     try:
         for path in a.ids:
-            ids = read_ids(path)
-            toks = [t for t in eng.generate(ids, 1, {"experimental_speed_projection": True}, threading.Event())
-                    if t is not None]
+            toks = [t for t in eng.generate(read_ids(path), 1, {"experimental_speed_projection": True},
+                                            threading.Event()) if t is not None]
             served[path] = int(toks[0])
     finally:
         eng.close()
     agree, rows = 0, []
     for path in a.ids:
-        d = out / (pathlib.Path(path).stem + "-pertoken.bin")
+        d = out / (pathlib.Path(path).stem + "-oneshot.f32")
         if not d.exists():
-            run_oneshot(cfg, [*vec, "--tokens-file", str(path), "--max-new", "1", "--dump-logits", str(d)],
-                        out / (pathlib.Path(path).stem + "-pertoken.log"))
-        L = load_logits(d)
-        n = len(read_ids(path))
-        ref = int(np.argmax(L[min(n, L.shape[0]) - 1]))
+            run_oneshot(cfg, [*vec, "--tokens-file", str(path), "--max-new", "1"],
+                        out / (pathlib.Path(path).stem + "-oneshot.log"), {"STRATA_DUMP_FIRST_LOGITS": str(d)})
+        ref = int(np.argmax(np.fromfile(d, dtype="<f4")))
         agree += int(ref == served[path])
-        rows.append({"ids": path, "served": served[path], "per_token": ref})
+        rows.append({"ids": path, "served": served[path], "oneshot": ref})
     res = {"agree": agree, "total": len(a.ids), "rows": rows}
     (out / "pathcheck.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
     print(json.dumps({"agree": agree, "total": len(a.ids)}))
@@ -573,6 +587,8 @@ def main(argv=None) -> int:
     p.add_argument("vec_args", help="the vector flags as one string")
     p.add_argument("ids", nargs="+")
     p.add_argument("--out", required=True)
+    p.add_argument("--start", type=int, default=32, help="the shortest prefix")
+    p.add_argument("--step", type=int, default=8, help="prefix length step")
     p = sub.add_parser("switch")
     p.add_argument("out")
     p.add_argument("--url", required=True)
