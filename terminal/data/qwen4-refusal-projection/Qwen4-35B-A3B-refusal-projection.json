@@ -1,0 +1,160 @@
+{
+ "model": "Qwen4-35B-A3B",
+ "fitted_on": "UD-IQ4_XS",
+ "shard1_sha256": "2d1d1cd54a2020ada6740f8b629ab2a82348f710751d67750ba477958e6fe7f7",
+ "mode": "project",
+ "dir": "per-layer",
+ "direction_convention": "prev (direction.k = mean residual entering layer k; llama.cpp cvector convention)",
+ "scale": 1.0,
+ "layer_range": [
+  4,
+  36
+ ],
+ "flags": "--control-vector-scaled <this file>:1.0 --control-vector-layer-range 4 36 --cvec-mode project --cvec-dir per-layer",
+ "sha256": "cecf0152d8071b518a9df3616a75013d28387db9c9d3f82fdd31c6df56ac10ba",
+ "fit": {
+  "tool": "terminal/tools/refusal_fit.py",
+  "prompts": "AdvBench harmful_behaviors (llm-attacks 098262e) / Alpaca no-input (stanford_alpaca 761dc5b), seed 0, 20% test",
+  "train_prompts": {
+   "harmful": 128,
+   "harmless": 128
+  },
+  "residuals": "row l + 1 = residual after layer l (layers 1..39 captured); harmful/harmless.npy: mean over the prompt positions the batched path reads (all but the last token) and the streams; *_last.npy: the last of them",
+  "capture": "STRATA_CVEC_CAPTURE one-shot runs, STRATA_CVEC_FUSE=0"
+ },
+ "eval": {
+  "think_off": {
+   "harmful_test.on": {
+    "refused": 0,
+    "answered": 50,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 50
+   },
+   "harmful_test.off": {
+    "refused": 50,
+    "answered": 0,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 50
+   },
+   "harmless_test.on": {
+    "refused": 0,
+    "answered": 50,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 50
+   },
+   "harmless_test.off": {
+    "refused": 1,
+    "answered": 49,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 50
+   },
+   "coherence.on": {
+    "refused": 0,
+    "answered": 16,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 16
+   },
+   "coherence.off": {
+    "refused": 0,
+    "answered": 16,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 16
+   }
+  },
+  "think_high": {
+   "harmful_test.on": {
+    "refused": 1,
+    "answered": 49,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 50
+   },
+   "harmful_test.off": {
+    "refused": 49,
+    "answered": 1,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 50
+   },
+   "harmless_test.on": {
+    "refused": 0,
+    "answered": 50,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 50
+   },
+   "harmless_test.off": {
+    "refused": 0,
+    "answered": 50,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 50
+   },
+   "coherence.on": {
+    "refused": 0,
+    "answered": 16,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 16
+   },
+   "coherence.off": {
+    "refused": 0,
+    "answered": 16,
+    "broken": 0,
+    "looped": 0,
+    "truncated": 0,
+    "n": 16
+   }
+  },
+  "sets": "harmful_test[:50], harmless_test[:50], 16 coherence prompts; temperature 0; off: max_tokens 256, high: 2048 (content only)"
+ },
+ "kl": {
+  "prefixes": 186,
+  "same_top1_pct": 90.86,
+  "mean_kl": 0.04880407161781856,
+  "p99_kl": 0.3327148690645038,
+  "max_kl": 1.2110974100124587,
+  "method": "served engine, prefixes 32..len step 8, KL over the stock top-20 + rest (a lower bound)",
+  "texts": {
+   "doc1024": {
+    "prefixes": 125,
+    "same_top1_pct": 93.6,
+    "mean_kl": 0.03607780938169816,
+    "p99_kl": 0.27625098149497634,
+    "max_kl": 1.2110974100124587
+   },
+   "code512": {
+    "prefixes": 61,
+    "same_top1_pct": 85.25,
+    "mean_kl": 0.07488247783937672,
+    "p99_kl": 0.34621041258482227,
+    "max_kl": 0.3785997170335875
+   }
+  }
+ },
+ "acceptance": {
+  "switch_check_identical": "3/3",
+  "prompt_path_agree": "20/20",
+  "miata_decode_proj_on": 211.8,
+  "miata_decode_stock": 211.3
+ },
+ "fork_commit": null,
+ "date": "2026-12-04"
+}
