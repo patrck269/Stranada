@@ -3,6 +3,9 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -37,6 +40,34 @@ bool upload_here(std::string& err) {
         return false;
     }
     return true;
+}
+
+// STRATA_CVEC_CAPTURE=<file>: every cvec_apply outside a CUDA graph capture appends the residual it was given, after the
+// pending write - int32 layer, int32 T, float32[T x hc x n_embd] - for fitting a direction (terminal/tools/refusal_fit.py).
+// The loaded vector then starts switched off, so the residuals are the stock model's.
+std::FILE* capture_file() {
+    static std::FILE* f = [] {
+        const char* p = std::getenv("STRATA_CVEC_CAPTURE");
+        return (p != nullptr && *p != '\0') ? std::fopen(p, "ab") : nullptr;
+    }();
+    return f;
+}
+
+void capture_residual(const float* R, int64_t layer, int64_t T, int64_t r_ld, cudaStream_t st) {
+    std::FILE* f = capture_file();
+    if (f == nullptr) return;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return;
+    const int64_t D = g_cvec.hc * g_cvec.n_embd;
+    std::vector<float> h((size_t) (T * D));
+    if (cudaMemcpy2DAsync(h.data(), (size_t) D * sizeof(float), R, (size_t) r_ld * sizeof(float), (size_t) D * sizeof(float),
+                          (size_t) T, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+        throw std::runtime_error("cvec capture: device-to-host copy failed");
+    const int32_t hdr[2] = {(int32_t) layer, (int32_t) T};
+    std::fwrite(hdr, sizeof hdr, 1, f);
+    std::fwrite(h.data(), sizeof(float), h.size(), f);
+    std::fflush(f);
 }
 
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
@@ -116,7 +147,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     cudaSetDevice(prev);
     g_dir_host = dir;
     g_s_host = s;
-    g_on_host = true;
+    g_on_host = capture_file() == nullptr;   // a capture run reads the stock residuals: the vector starts off
     if (!upload_here(err)) return false;
     const DevTables& t = g_dev[cur_device()];
     g_cvec.dir = t.dir;
@@ -169,6 +200,7 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
                                                             inj, inj_ld, write ? 1 : 0);
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
+    capture_residual(R, layer, T, r_ld, (cudaStream_t) stream);
 }
 
 }  // namespace strata::kernels

@@ -14,6 +14,10 @@
 // per request through a device flag, so the captured graphs are the same either way.  With the flag off the
 // result is bit-identical to the engine without a vector: the kernel then only applies the pending residual
 // write, with the fused read's own arithmetic.
+//
+// STRATA_CVEC_CAPTURE=<file> (fitting only, terminal/tools/refusal_fit.py capture): the loaded vector starts switched off
+// and every cvec_apply outside a CUDA graph capture appends `int32 layer, int32 T, float32[T x hc x n_embd]`, the
+// residual after layer `layer`'s FFN write.
 #pragma once
 
 #include <cstdint>
