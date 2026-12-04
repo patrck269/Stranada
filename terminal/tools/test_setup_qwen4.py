@@ -56,7 +56,7 @@ def qwen4_switch(released: bool):
 class Table(unittest.TestCase):
     def test_the_family_matches_the_data(self):
         fam = setup.QWEN4_FAMILIES["qwen4-35b-a3b"]
-        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"])
+        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
         self.assertEqual((fam["arch"], fam["tag"], fam["name"], fam["title"]), (qwen4_family.ARCH, "qwen4-35b-a3b-", "qwen4-35b-a3b", "Qwen Qwen4-35B-A3B"))
         self.assertTrue(fam["qwen4"])
         for name, (size, sha) in qwen4_family.FILES.items():
@@ -528,7 +528,7 @@ class GgufBuild(unittest.TestCase):
             return rc, written, says, ran, downloaded, root
 
     def test_the_family_lists_six_builds_and_the_rule_never_recommends_an_unsloth_quant(self):
-        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"])
+        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
         for vram, ram in ((8.0, 16), (16.0, 32), (24.0, 64), (32.0, 128), (96.0, 256)):
             self.assertNotIn(qwen4_fit.recommend(vram, ram)["build"], qwen4_family.GGUF_BUILDS)
         self.assertEqual(qwen4_family.model_key("UD-Q4_K_XL"), "qwen4-35b-a3b-ud-q4_k_xl")
@@ -565,7 +565,7 @@ class GgufBuild(unittest.TestCase):
         self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
 
     def test_each_quant_installs_with_the_same_flow_and_its_own_files(self):
-        for quant in ("UD-IQ4_XS", "UD-IQ3_XXS"):
+        for quant in ("UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"):
             with self.subTest(quant=quant):
                 rc, w, says, ran, downloaded, root = self.run_install(model=quant)
                 self.assertEqual(rc, 0)
@@ -596,7 +596,7 @@ class GgufBuild(unittest.TestCase):
                 self.assertTrue(any(f"{quant} (Unsloth GGUF)" in s or f"Unsloth's {quant} GGUF" in s for s in says), says)
 
     def test_the_second_quant_finds_the_shared_files_already_there(self):
-        for quant in ("UD-IQ4_XS", "UD-IQ3_XXS"):
+        for quant in ("UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"):
             self.assertEqual(qwen4_family.gguf_files(quant)["shard2"], qwen4_family.gguf_files("UD-Q4_K_XL")["shard2"])        # one local name, one size, one hash: never downloaded twice
             self.assertEqual(qwen4_family.gguf_files(quant)["mmproj"], qwen4_family.gguf_files("UD-Q4_K_XL")["mmproj"])
             self.assertEqual(qwen4_family.gguf_remote(quant)["shard2"], qwen4_family.gguf_remote("UD-Q4_K_XL")["shard2"])
@@ -604,12 +604,13 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(setup.qwen4_gguf_urls("shard1", quant)[-1], f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION}/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
 
     def test_the_quant_table_has_every_pin_filled(self):
-        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"))
+        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"))
         self.assertEqual(set(qwen4_family.GGUF_QUANTS), set(qwen4_family.GGUF_BUILDS))
         self.assertEqual(qwen4_family.GGUF_BUILD, qwen4_family.GGUF_BUILDS[0])                      # the default pick keeps the old name
         self.assertEqual(qwen4_family.GGUF_FILES["shard1"], qwen4_family.GGUF_QUANTS["UD-Q4_K_XL"]["shard1"])
         self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"))
         self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ3_XXS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"))
+        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ2_M"]["shard1"], ("Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", 15_092_736_096, "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"))
         for b, q in qwen4_family.GGUF_QUANTS.items():
             name, size, sha = q["shard1"]
             self.assertTrue(size and re.fullmatch(r"[0-9a-f]{64}", sha), b)
@@ -621,7 +622,7 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(qwen4_family.build_of_model_name("qwen4-35b-a3b-" + b.lower()), b)
             self.assertTrue(qwen4_family.is_gguf_build(b) and qwen4_family.is_qwen4_model_path(name))
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
-        self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 3)
+        self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 4)
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, qwen4_family.GGUF_BUILDS)
         for b in qwen4_family.GGUF_BUILDS:                                                                  # the same engine argv for every quant: only the trunk's name differs
@@ -633,9 +634,12 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual([needs[b]["build"] for b in qwen4_family.GGUF_BUILDS], list(qwen4_family.GGUF_BUILDS))
         self.assertGreater(needs["UD-Q4_K_XL"]["vram_need_gib"], needs["UD-IQ4_XS"]["vram_need_gib"])
         self.assertGreater(needs["UD-IQ4_XS"]["vram_need_gib"], needs["UD-IQ3_XXS"]["vram_need_gib"])
+        self.assertGreater(needs["UD-IQ3_XXS"]["vram_need_gib"], needs["UD-IQ2_M"]["vram_need_gib"])
         self.assertGreater(needs["UD-Q4_K_XL"]["download_gb"], needs["UD-IQ4_XS"]["download_gb"])
         self.assertGreater(needs["UD-IQ4_XS"]["download_gb"], needs["UD-IQ3_XXS"]["download_gb"])
-        self.assertEqual(needs["UD-IQ3_XXS"]["mode"], "resident")                                           # the smallest sits wholly on a 24 GB card at 64K
+        self.assertGreater(needs["UD-IQ3_XXS"]["download_gb"], needs["UD-IQ2_M"]["download_gb"])
+        self.assertEqual(needs["UD-IQ3_XXS"]["mode"], "resident")                                           # the 3-bit and the 2-bit quant sit wholly on a 24 GB card at 64K
+        self.assertEqual(needs["UD-IQ2_M"]["mode"], "resident")
         self.assertIn("UD-IQ4_XS", [f for f in needs["UD-IQ4_XS"]["files"]][0])
         for b in qwen4_family.GGUF_BUILDS:                                                                  # nothing is refused anywhere: a small card only warns and says where the rest lives
             small = setup.qwen4_gguf_advise(8.0, 16.0, build=b)
@@ -653,9 +657,10 @@ class GgufBuild(unittest.TestCase):
             s = M.Strata(HERE.parent)
             sizes = {b: s.own_size("qwen4-35b-a3b", b) for b in qwen4_family.GGUF_BUILDS}
             self.assertEqual([sizes[b]["label"] for b in qwen4_family.GGUF_BUILDS], [f"{b} (Unsloth GGUF)" for b in qwen4_family.GGUF_BUILDS])
-            self.assertEqual([sizes[b]["arena_gb"] for b in qwen4_family.GGUF_BUILDS], [24.7, 20.5, 17.2])
+            self.assertEqual([sizes[b]["arena_gb"] for b in qwen4_family.GGUF_BUILDS], [24.7, 20.5, 17.2, 15.1])
             self.assertGreater(sizes["UD-Q4_K_XL"]["download_gb"], sizes["UD-IQ4_XS"]["download_gb"])
             self.assertGreater(sizes["UD-IQ4_XS"]["download_gb"], sizes["UD-IQ3_XXS"]["download_gb"])
+            self.assertGreater(sizes["UD-IQ3_XXS"]["download_gb"], sizes["UD-IQ2_M"]["download_gb"])
             for b in qwen4_family.GGUF_BUILDS:
                 row = s.qwen4_fit_row(b, 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
                 self.assertFalse(row["recommended"], b)
@@ -669,7 +674,7 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(row["contexts"][-1], 524288)
             self.assertTrue(row["loop_available"])
         with tempfile.TemporaryDirectory() as d:
-            for b in ("UD-IQ4_XS", "UD-IQ3_XXS"):
+            for b in ("UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"):
                 files = M.expected_files(setup, "qwen4-35b-a3b", b, Path(d), True)
                 self.assertEqual([Path(f["path"]).name for f in files], [qwen4_family.GGUF_QUANTS[b]["shard1"][0], qwen4_family.GGUF_FILES["shard2"][0], qwen4_family.GGUF_FILES["mmproj"][0]])
 
@@ -777,7 +782,7 @@ class GgufBuild(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "UD-Q4_K_XL")
             self.assertTrue(size["qwen4"])
             self.assertEqual(size["format"], "gguf")
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-3:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-4:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
             row = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
             self.assertFalse(row["recommended"])
             self.assertEqual(row["mode"], "hybrid")
@@ -816,7 +821,7 @@ class ConfigAndCatalog(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "Compact")
             self.assertEqual(size["download_gb"], round((11_489_329_152 + 11_520_226_288 + 893_190_144 + 375_226_368) / 1e9, 1))     # model + PLE-Q4 + Vision + MTP
             self.assertTrue(size["qwen4"])
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS"])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
         with qwen4_switch(False), mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
             fams = M.Strata(HERE.parent).own_families()
             self.assertNotIn("qwen4-35b-a3b", fams)
