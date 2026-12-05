@@ -891,6 +891,13 @@ if(STRATA_NATIVE_EXPERTS)
           set_tests_properties(native_expert_parity_v31_${_gu}_${_dn} PROPERTIES TIMEOUT 180)
         endforeach()
       endforeach()
+      # Unsloth's 1- and 2-bit Qwen4-35B-A3B quants (UD-IQ1_S .. UD-IQ2_S) at the q4_lite shapes (hidden 2048, FF 512): the IQ1_S gate/up kernels and the
+      # IQ2_XXS / IQ2_XS / IQ2_S down kernels in every pair the files use, and the IQ1_M down kernel (in the list for completeness: no file uses it)
+      foreach(_pair iq1_s/iq2_xxs iq1_s/iq2_xs iq1_m/iq2_xxs iq1_m/iq2_xs iq1_m/iq2_s iq2_xxs/iq2_xs iq2_xxs/iq2_s iq2_xs/iq2_s iq1_m/iq1_m)
+        string(REPLACE "/" "_" _name "${_pair}")
+        add_test(NAME native_expert_parity_q4_${_name} COMMAND native_expert_parity --synthetic ${_pair})
+        set_tests_properties(native_expert_parity_q4_${_name} PROPERTIES TIMEOUT 180 ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
+      endforeach()
       # the dense projections (Q5_0, Q6_K, Q5_K, Q4_K, Q8_0, IQ4_XS, IQ4_NL ...): decode MMVQ and the prompt's dequantizers
       add_executable(native_dense_parity src/kernels/native_dense_parity.cpp)
       target_include_directories(native_dense_parity PRIVATE ${_strata_gpu_include_directories})

@@ -13,11 +13,13 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     source rows, not a re-quantization.
   * `blk.<trunk>.*` (the MTP block) and `per_layer_token_embd.weight` (the 20B n-gram table) are left out: the
     former is a separate drafter, the latter is read from the original file with `--ple-gguf`.
+  * a model in more than two shards (Unsloth's BF16: the trunk in shards 1 and 2, the PLE table in shard 3) is read
+    whole: the tensors of every shard of `split.count` beside shard 1 go into the one view.
 
     python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+`--ple-gguf` names the shard that holds the PLE table.
 """
 from __future__ import annotations
 import sys
@@ -83,6 +85,21 @@ def main() -> int:
     src = Path(a.gguf)
     r = gguf.GGUFReader(str(src))
     meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
+    # the other shards of a split file (model-0000K-of-0000N.gguf beside shard 1): the ones that are there are read; a missing
+    # one may only be the shard that holds nothing but the PLE table (read with --ple-gguf), which the check below makes sure of
+    count = int(meta.get("split.count", 1) or 1)
+    tag = "-00001-of-%05d.gguf" % count
+    if count > 1 and not src.name.endswith(tag):
+        print("%s is not shard 1 of %d (its name does not end in %s)" % (src.name, count, tag))
+        return 1
+    others = [src.with_name(src.name[:-len(tag)] + "-%05d-of-%05d.gguf" % (k, count)) for k in range(2, count + 1)]
+    readers = [r] + [gguf.GGUFReader(str(o)) for o in others if o.is_file()]
+    names = {t.name for rd in readers for t in rd.tensors}
+    expected = int(meta.get("split.tensors.count", len(names)) or len(names))
+    if len(names) + (0 if "per_layer_token_embd.weight" in names else 1) < expected:
+        print("the model has %d tensors and %d were found: put its other shards (%s) beside %s"
+              % (expected, len(names), ", ".join(o.name for o in others if not o.is_file()), src.name))
+        return 1
     arch = meta.get("general.architecture")
     if arch != "qwen4exp":
         print("this is %r, not a qwen4exp file" % (arch,))
@@ -115,7 +132,7 @@ def main() -> int:
             val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
-    for t in r.tensors:
+    for t in (t for rd in readers for t in rd.tensors):
         if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
             continue
         data = t.data

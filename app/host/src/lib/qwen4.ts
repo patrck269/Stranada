@@ -45,10 +45,11 @@ export const QWEN4_CONTEXTS_STRATA: readonly number[] = Object.freeze(QWEN4_CONT
 export const qwen4Contexts = (build?: string | null): number[] => [...(isQwen4GgufBuild(build) ? QWEN4_CONTEXTS : QWEN4_CONTEXTS_STRATA)];
 export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
 export type Qwen4Build = typeof QWEN4_BUILDS[number];
-/** Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD): listed after the three, never recommended, no PLE choice of their own; the same flow for every quant. */
-export const QWEN4_GGUF_BUILDS = ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-IQ2_M'] as const;
+/** Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD, then the others largest first): listed after the three, never recommended, no PLE choice of their own; the same flow for every quant. */
+export const QWEN4_GGUF_BUILDS = ['UD-Q4_K_XL', 'UD-Q8_K_XL', 'Q8_0', 'UD-Q6_K_XL', 'UD-Q6_K', 'UD-Q5_K_XL', 'UD-Q5_K_M', 'UD-Q5_K_S', 'UD-Q4_K_M', 'UD-Q4_K_S', 'UD-IQ4_NL', 'UD-IQ4_XS',
+  'UD-Q3_K_XL', 'UD-IQ3_S', 'UD-IQ3_XXS', 'UD-Q2_K_XL', 'UD-IQ2_M', 'UD-IQ2_S', 'UD-IQ2_XS', 'UD-IQ2_XXS', 'UD-IQ1_M', 'UD-IQ1_S'] as const;
 export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
-export const QWEN4_GGUF_TITLES: Readonly<Record<string, string>> = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-IQ2_M': 'UD-IQ2_M (Unsloth GGUF)' });
+export const QWEN4_GGUF_TITLES: Readonly<Record<string, string>> = Object.freeze(Object.fromEntries(QWEN4_GGUF_BUILDS.map(b => [b, `${b} (Unsloth GGUF)`])));
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
 export const qwen4GgufBuildOf = (model?: string | null): string | null => { const w = String(model ?? '').toLowerCase().replace(/^qwen4-35b-a3b-/, ''); return QWEN4_GGUF_BUILDS.find(b => b.toLowerCase() === w) ?? null; };
@@ -66,9 +67,9 @@ export function qwen4BuildForVram(vramGib: number | null | undefined): Qwen4Buil
   if (Number.isFinite(v) && v > 0) for (const b of QWEN4_BUILDS) if (v >= QWEN4_FIT.vramBuilds[b]) best = b;
   return best;
 }
-/** The builds in the order the screens list them (Compact, Balanced, Ultra, then UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, UD-IQ2_M); anything else (a custom build) after them, in the order given. */
+/** The builds in the order the screens list them (Compact, Balanced, Ultra, then the GGUF builds in QWEN4_GGUF_BUILDS order); anything else (a custom build) after them, in the order given. */
 export function orderQwen4Sizes<T extends { model: string; custom?: boolean }>(sizes: T[]): T[] {
-  const rank = (s: T) => s.custom ? 10 : (i => i >= 0 ? i : isQwen4GgufBuild(s.model) ? 3 + QWEN4_GGUF_BUILDS.indexOf(qwen4GgufBuildOf(s.model) as typeof QWEN4_GGUF_BUILDS[number]) / 10 : 5)((QWEN4_BUILDS as readonly string[]).indexOf(s.model));
+  const rank = (s: T) => s.custom ? 10 : (i => i >= 0 ? i : isQwen4GgufBuild(s.model) ? 3 + QWEN4_GGUF_BUILDS.indexOf(qwen4GgufBuildOf(s.model) as typeof QWEN4_GGUF_BUILDS[number]) / 100 : 5)((QWEN4_BUILDS as readonly string[]).indexOf(s.model));
   return sizes.map((s, i) => ({ s, i })).sort((a, b) => rank(a.s) - rank(b.s) || a.i - b.i).map(x => x.s);
 }
 /** The chat's Effort menu for this model (the session preference "thinking"): four levels, never collapsed (qwen4_family.EFFORTS / EFFORT_WORDS). High is the default. */
