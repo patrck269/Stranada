@@ -317,11 +317,11 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if backend:
             cfg["backend"] = backend
         return cfg, []
-    if family == "qwen4-35b-a3b" and _is_qwen4_gguf(model):      # the GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, prepared by setup (the trunk view next to the shards, then the MTP rt folder)
+    if family == "qwen4-35b-a3b" and _is_qwen4_gguf(model):      # the GGUF builds (qwen4_family.GGUF_BUILDS): Unsloth's file, prepared by setup (the trunk view next to the shards, then the MTP rt folder)
         from strata_control import qwen4_family
         folder = Path(model_dir)
         trunk = folder / qwen4_family.gguf_trunk_view(model)
-        shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]
+        shard2 = folder / qwen4_family.gguf_files(model)["shard2"][0]
         tag = (pack_name or (qwen4_family.TAG + model)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not trunk.is_file():

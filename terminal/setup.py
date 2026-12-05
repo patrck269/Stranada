@@ -11169,8 +11169,8 @@ QWEN4_FAMILIES = {
         "about": "a 35B-A3B mixture-of-experts model (3B active, thinking on or off, reads pictures): three builds, Compact for a 12 to 16 GB card, Balanced for 24 GB, Ultra for 32 GB and more",
         "license": qwen4_family.LICENSE_NOTE,
         "models": {**{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-qwen4_fit.disk_gb(b, "Q4", False, False, False) // 1))} for b in qwen4_family.BUILDS},
-                   # Unsloth's GGUF quants (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): never recommended by the rule; the second file holds the PLE table
-                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.GGUF_PLE_BYTES) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
+                   # Unsloth's GGUF quants (qwen4_family.GGUF_BUILDS): never recommended by the rule; the second file holds the PLE table
+                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.gguf_ple_bytes(b)) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
     }
 }
 
@@ -11301,7 +11301,7 @@ def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
     pinned = qwen4_family.gguf_files(build)[role][1]
     if pinned:
         return int(pinned)
-    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.GGUF_PLE_BYTES, "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
+    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.gguf_ple_bytes(build), "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
 
 
 def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
@@ -11322,7 +11322,7 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
         slots = F.gguf_expert_slots(vram_gib)
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of {build}" + (f" (about {slots} of the {F.GGUF_EXPERT_SLOTS_TOTAL} expert slots)" if slots else "") + "; the rest of the model is read from RAM, which is slower.")
     if not unified and ram_gib is not None and float(ram_gib) < F.GGUF_RAM_NEED_GIB and mode != "drive":
-        warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the 10.7 GiB PLE table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
+        warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the {F.gguf_ple_bytes(build) / 2 ** 30:.1f} GiB PLE table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
     dl = qwen4_gguf_download_gb(vision, mtp, loop, build)
     if disk_free_gb is not None and disk_free_gb < dl + F.DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")

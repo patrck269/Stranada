@@ -318,7 +318,9 @@ test('the strings of the Qwen4 panel are in all ten languages with the same plac
 
 test('Unsloth UD-Q4_K_XL (the default GGUF pick) sits after the three, is never the recommendation and keeps the same settings', async () => {
   assert.equal(QWEN4_GGUF_BUILD, 'UD-Q4_K_XL');
-  assert.deepEqual(QWEN4_ALL_BUILDS, ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-IQ2_M']);
+  assert.deepEqual(QWEN4_ALL_BUILDS, ['Compact', 'Balanced', 'Ultra', ...QWEN4_GGUF_BUILDS]);
+  assert.deepEqual(QWEN4_GGUF_BUILDS.slice(0, 3), ['UD-Q4_K_XL', 'UD-Q8_K_XL', 'Q8_0'], 'the default pick, then the others largest first');
+  assert.equal(QWEN4_GGUF_BUILDS.at(-1), 'UD-IQ1_S');
   assert.deepEqual(QWEN4_MODELS, ['Compact', 'Balanced', 'Ultra'], 'the three of Strata\'s own quantization are unchanged');
   for (const name of ['UD-Q4_K_XL', 'ud-q4_k_xl', 'qwen4-35b-a3b-ud-q4_k_xl']) assert.equal(isQwen4GgufBuild(name), true, name);
   for (const name of ['Ultra', 'compact', '', null, 'ud-q4_k_xl-x']) assert.equal(isQwen4GgufBuild(name), false, String(name));
@@ -640,23 +642,22 @@ test('the three Unsloth GGUF quants: the Python table, the server and the screen
   const family = py('qwen4_family.py'), fit = py('qwen4_fit.py');
   const screen = await bundle('./src/lib/qwen4');
   const pyBuilds = /GGUF_BUILDS = \(([^)]*)\)/.exec(family)[1].match(/"([\w-]+)"/g).map(w => w.replaceAll('"', ''));
-  assert.deepEqual(pyBuilds, ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-IQ2_M']);
+  assert.deepEqual(pyBuilds, ['UD-Q4_K_XL', 'UD-Q8_K_XL', 'Q8_0', 'UD-Q6_K_XL', 'UD-Q6_K', 'UD-Q5_K_XL', 'UD-Q5_K_M', 'UD-Q5_K_S', 'UD-Q4_K_M', 'UD-Q4_K_S', 'UD-IQ4_NL', 'UD-IQ4_XS',
+    'UD-Q3_K_XL', 'UD-IQ3_S', 'UD-IQ3_XXS', 'UD-Q2_K_XL', 'UD-IQ2_M', 'UD-IQ2_S', 'UD-IQ2_XS', 'UD-IQ2_XXS', 'UD-IQ1_M', 'UD-IQ1_S']);
   assert.deepEqual([...QWEN4_GGUF_BUILDS], pyBuilds, 'server/qwen4.mjs');
   assert.deepEqual([...screen.QWEN4_GGUF_BUILDS], pyBuilds, 'src/lib/qwen4.ts');
   assert.deepEqual(/GGUF_QUANT_NAMES = \(([^)]*)\)/.exec(fit)[1].match(/"([\w-]+)"/g).map(w => w.replaceAll('"', '')), pyBuilds, 'qwen4_fit.GGUF_QUANT_NAMES');
-  for (const b of pyBuilds) {                                           // the title and the shard 1 name of each quant are in the one Python table
-    const row = new RegExp(`"${b}": \\{"title": "([^"]+)"`).exec(family);
-    assert.ok(row, b);
-    assert.equal(QWEN4_GGUF_TITLES[b], row[1], b);
-    assert.equal(screen.QWEN4_GGUF_TITLES[b], row[1], b);
-    assert.match(family, new RegExp(`"shard1": \\("Qwen4-35B-A3B-${b}-00001-of-00002\\.gguf", \\d[\\d_]+, "[0-9a-f]{64}"\\)`), `${b} is pinned`);
+  for (const b of pyBuilds) {                                           // each quant has its row in the one Python table (title "<b> (Unsloth GGUF)", shard 1 pinned)
+    assert.match(family, new RegExp(`"${b}": _gguf_quant\\("${b}", "[^"]+", \\d[\\d_]+, "[0-9a-f]{64}"`), `${b} is pinned`);
+    assert.equal(QWEN4_GGUF_TITLES[b], `${b} (Unsloth GGUF)`, b);
+    assert.equal(screen.QWEN4_GGUF_TITLES[b], `${b} (Unsloth GGUF)`, b);
   }
   for (const b of pyBuilds) for (const name of [b, b.toLowerCase(), `qwen4-35b-a3b-${b.toLowerCase()}`]) {
     assert.equal(isQwen4GgufBuild(name), true, name);
     assert.equal(screen.isQwen4GgufBuild(name), true, name);
     assert.equal(qwen4GgufBuildOf(name), b, name);
   }
-  for (const name of ['Compact', 'Ultra', 'UD-Q5_K_XL', '', null, 'ud-iq4_xs-x', 'qwen4-35b-a3b-iq4_xs']) assert.equal(isQwen4GgufBuild(name), false, String(name));
+  for (const name of ['Compact', 'Ultra', 'BF16', 'UD-Q3_K_M', '', null, 'ud-iq4_xs-x', 'qwen4-35b-a3b-iq4_xs']) assert.equal(isQwen4GgufBuild(name), false, String(name));
   // the run config of each quant: its build, Loop ready on CUDA and Metal (not HIP yet), the draft layer, pictures and the int8 default
   for (const b of pyBuilds) {
     const cfg = { ...q4Cfg, model_name: `qwen4-35b-a3b-${b.toLowerCase()}`, args: ['--native', b === 'UD-Q4_K_XL' ? '/m/trunk40.gguf' : `/m/trunk40-${b}.gguf`, '--ple-gguf', '/m/shard2.gguf'] };
@@ -681,9 +682,9 @@ test('the three Unsloth GGUF quants: the Python table, the server and the screen
   const { nativeCatalogModels, catalogVersionLabel } = await bundle('./src/lib/native-catalog');
   const make = (model, extra = {}) => ({ id: `qwen4-35b-a3b-${model.toLowerCase()}`, model, about: '', download_gb: 25, ram_needed_gb: 16, experts_gb: 10, on_this_pc: null, installed: false, images: true, ...extra });
   const group = nativeCatalogModels([{ family: 'qwen4-35b-a3b', title: 'Qwen Qwen4-35B-A3B', about: '', experimental: false, images: true,
-    sizes: [make('UD-IQ2_M', { format: 'gguf' }), make('UD-IQ3_XXS', { format: 'gguf' }), make('UD-IQ4_XS', { format: 'gguf' }), make('UD-Q4_K_XL', { format: 'gguf' }), make('Ultra'), make('Compact'), make('Balanced'), make('Mine', { custom: true, displayName: 'My Qwen4' })] }]).find(g => g.family === 'qwen4-35b-a3b');
-  assert.deepEqual(group.sizes.map(x => x.model), ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-IQ2_M', 'Mine']);
-  assert.deepEqual(group.sizes.slice(3, 7).map(catalogVersionLabel), ['UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-IQ2_M (Unsloth GGUF)']);
+    sizes: [make('UD-IQ1_S', { format: 'gguf' }), make('UD-IQ2_M', { format: 'gguf' }), make('UD-IQ3_XXS', { format: 'gguf' }), make('Q8_0', { format: 'gguf' }), make('UD-IQ4_XS', { format: 'gguf' }), make('UD-Q4_K_XL', { format: 'gguf' }), make('Ultra'), make('Compact'), make('Balanced'), make('Mine', { custom: true, displayName: 'My Qwen4' })] }]).find(g => g.family === 'qwen4-35b-a3b');
+  assert.deepEqual(group.sizes.map(x => x.model), ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'Q8_0', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-IQ2_M', 'UD-IQ1_S', 'Mine']);
+  assert.deepEqual(group.sizes.slice(3, 9).map(catalogVersionLabel), ['UD-Q4_K_XL (Unsloth GGUF)', 'Q8_0 (Unsloth GGUF)', 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-IQ2_M (Unsloth GGUF)', 'UD-IQ1_S (Unsloth GGUF)']);
   // none of them is recommended, and none has a PLE choice of its own (shard 2 holds the table)
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /!isQwen4GgufBuild\(selectedModel\)/);
@@ -699,14 +700,14 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
   assert.match(fit, /^CONTEXTS_STRATA = \[c for c in CONTEXTS if c <= 524288\]/m);
   assert.deepEqual([...screen.QWEN4_CONTEXTS_STRATA], python.filter(c => c <= 524288), 'src/lib/qwen4.ts QWEN4_CONTEXTS_STRATA is qwen4_fit.CONTEXTS_STRATA');
   for (const b of ['Compact', 'Balanced', 'Ultra']) assert.deepEqual(screen.qwen4Contexts(b), python.filter(c => c <= 524288), `${b}: up to 512K`);
-  for (const b of ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-IQ2_M']) assert.deepEqual(screen.qwen4Contexts(b), python, `${b}: up to 1M`);
+  for (const b of QWEN4_GGUF_BUILDS) assert.deepEqual(screen.qwen4Contexts(b), python, `${b}: up to 1M`);
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /const contextList = \(isQ4Selected \? \(q4\?\.contexts\?\.length \? q4\.contexts : qwen4Contexts\(selectedSize\?\.model\)\) : null\)/, 'a Qwen4 build shows its own menu (the catalog row\'s, whichever build it is)');
   assert.match(models, /if \(top && context > top\) setContext\(top\)/, 'a build with a smaller maximum takes the largest context it has');
   assert.match(models, /n >= 1048576 && n % 1048576 === 0 \? `\$\{n \/ 1048576\}M`/, 'the 1M label');
   // the Loop row is shown for every build of the family that is not a person's own file (q4Own), and its ready state is the table's per build and backend
   assert.match(models, /q4Own = isQ4Selected && !selectedSize\?\.custom/);
-  for (const b of ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-IQ2_M']) {
+  for (const b of ['Compact', 'Balanced', 'Ultra', ...QWEN4_GGUF_BUILDS]) {
     assert.equal(screen.qwen4LoopReady(b, 'cuda'), true, `${b}: Loop (2 steps) is offered and ready on CUDA`);
     assert.equal(qwen4LoopReady(b, 'cuda'), true, `${b} (server)`);
   }
