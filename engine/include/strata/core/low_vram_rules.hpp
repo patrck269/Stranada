@@ -9,9 +9,11 @@
 //      on 8 GB & 12 GB cards (RTX 3070 8 GB, RTX 4070 Ti 12 GB, RTX 5070 12 GB). Dampening default swaps (20 when
 //      < 12.5% resident, 32 when < 25%) and pinning the top 25% profile Zipf-head slots prevents PCIe thrashing
 //      while letting PCIe miss-sharing + RouterLookahead saturate the link.
-//   3. Automatic L3 CPU prefetch (STRATA_L3_PF=1): enabled by default when VRAM <= 13 GiB, > 50% of experts live
-//      in host RAM, and the CPU pool has >= 8 workers (measured +2..6% decode on 9-worker EPYC; avoided on 4-6
-//      worker desktops where static slicing loses work-stealing balance).
+//   3. STRATA_L3_PF (next-layer CPU L3 expert prefetch) was auto-on here for <= 13 GiB, > 50% host experts and
+//      >= 8 workers (+2..6% decode on a 9-worker EPYC). It is opt-in again since 2026-12-05: with it on, decode was
+//      -26..-29% on an emulated 12 GB card (RTX 3090 with a 13.7 GiB reserve, Ryzen 7 9800X3D, Flash-Next Swift IQ3_S,
+//      8 workers) and -16..-22% on an 8 GB RTX PRO 1000 laptop (Qwen4-35B-A3B IQ4_XS / NVFP4, 10 workers), with
+//      byte-identical output. See l3_pf_enabled.
 //   4. 4 GB VRAM cap (0-slot ExpertCache): allows auto-sizing to land cleanly on 0 VRAM expert slots (k_floor = 0)
 //      when VRAM only fits dense trunk + KV + small owned prefill buffers, routing 100% of experts through host RAM
 //      + PCIe share without failing Verifier::init.
@@ -129,14 +131,11 @@ inline int64_t low_vram_pin_slots(int64_t resident_slots, int64_t total_experts,
     return std::min<int64_t>(resident_slots, (int64_t) ((double) resident_slots * frac));
 }
 
-/// Whether STRATA_L3_PF (next-layer CPU L3 expert prefetch) should run.
-/// Explicit env value always wins; when unset, auto-enables on <= 13 GiB GPUs with > 50% host experts and >= 8 workers.
-inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64_t resident_slots,
-                               int64_t total_experts, int pool_workers) noexcept {
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    if (total_vram_bytes == 0 || total_vram_bytes > kLowVram13GiB) return false;
-    if (total_experts <= 0 || resident_slots * 2 >= total_experts) return false;
-    return pool_workers >= 8;
-}
+/// Whether STRATA_L3_PF (next-layer CPU L3 expert prefetch, plus static row slices) should run: only when the env asks
+/// for it (=1). The low-VRAM auto default (<= 13 GiB, > 50% host experts, >= 8 workers) is gone: with the prefetch on,
+/// the pool's own expert work gets slower (its DRAM reads compete with the prefetch's) and PcieAuto moves more misses
+/// to PCIe; Miata decode, interleaved A/B 2026-12-05: emulated 12 GB card + Flash-Next Swift IQ3_S 31.1 / 31.0 on vs
+/// 42.0 / 43.7 off; 8 GB RTX PRO 1000 + Qwen4 IQ4_XS 56.8 / 56.9 on vs 67.5 / 69.2 off.
+inline bool l3_pf_enabled(const char* env) noexcept { return env != nullptr && env[0] != '\0' && std::atoi(env) != 0; }
 
 }  // namespace strata::core
