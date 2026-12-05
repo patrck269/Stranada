@@ -1,0 +1,33 @@
+Qwen4-35B-A3B MTP draft vocabulary from Basalt (MIT License)
+=============================================================
+
+terminal/data/draft_vocab_qwen4_en.bin (40,282 little-endian int32 token ids, sha256
+1a8dee4e6d79f06f891d8ed4f5b2a7d959f7e128e31562958c8c6e08e13b8150) is the first tier ("base") of Basalt's Qwen4 MTP draft
+vocabulary, data/draft-vocab/qwen4-mtp.txt in https://github.com/jesdga95/basalt at commit 144cdbe7 (added by PR #1263,
+commit 053c9b92). The ids were converted to Strata's draft_vocab.bin format unchanged and in Basalt's order. That list is
+Strata's own data/draft_vocab_en.bin carried to Qwen4's vocabulary by token string, without its 243 [PAD] ids. Setup copies
+it to the Qwen4 GGUF build's MTP runtime (strata_control/qwen4_family.py GGUF_MTP_DRAFT_VOCAB, setup.qwen4_draft_vocab).
+
+Basalt is distributed under this licence:
+
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

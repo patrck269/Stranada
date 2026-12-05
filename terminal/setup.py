@@ -11434,13 +11434,36 @@ def qwen4_nvfp4_fetch(a, folder: Path, own: bool) -> Path:
     return ck
 
 
+def qwen4_draft_vocab(rt: Path) -> Path:
+    """The draft head's token subset in the GGUF build's MTP runtime: data/<qwen4_family.GGUF_MTP_DRAFT_VOCAB> copied to <rt>/draft_vocab.bin, which the engine reads by
+    itself with `--mtp <rt>` (the draft GEMV scores 40,282 rows instead of 248,320; verification still uses the whole head).  Copied when missing or when a file Strata
+    shipped (any data/draft_vocab*.bin) is there; a subset made by hand is kept.  A shipped file that does not match its pinned SHA-256 is not copied (one warning).
+    Returns `rt`."""
+    name, size, sha = qwen4_family.GGUF_MTP_DRAFT_VOCAB
+    new, dst = ROOT / "data" / name, rt / qwen4_family.GGUF_MTP_VOCAB_NAME
+    if not new.is_file():
+        return rt
+    data = new.read_bytes()
+    if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+        warn(f"data/{name} is not the file this Strata pinned: the draft layer scores the whole vocabulary")
+        return rt
+    if dst.exists():
+        old = hashlib.sha256(dst.read_bytes()).hexdigest()
+        shipped = {hashlib.sha256(f.read_bytes()).hexdigest() for f in (ROOT / "data").glob("draft_vocab*.bin")}
+        if old == sha or old not in shipped:
+            return rt
+    shutil.copyfile(new, dst)
+    ok("draft layer: the English and code token subset (less VRAM, faster drafts)")
+    return rt
+
+
 def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): tools/mtp_fetch.py fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
     tools/mtp_pack.py packs them with q8_0 experts, tools/mtp_rt.py makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused.  Any step that fails or whose tool this Strata does not have
     gives one warning and None: MTP is off for this build, the install goes on (MTP is optional and never stops it)."""
     rt = folder / qwen4_family.GGUF_MTP_RT
     if (rt / "dense.bin").is_file():
-        return rt
+        return qwen4_draft_vocab(rt)
     fetch, pack, make = (ROOT / t for t in qwen4_family.GGUF_MTP_CHAIN)
     missing = [t for t, p in zip(qwen4_family.GGUF_MTP_CHAIN, (fetch, pack, make)) if not p.is_file()]
     if missing:
@@ -11464,7 +11487,7 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
         warn("the draft layer's runtime was not written: MTP is off for this build")
         return None
     shutil.rmtree(work, ignore_errors=True)                                   # the fetched tensors and the packed GGUF are not needed again
-    return rt
+    return qwen4_draft_vocab(rt)
 
 
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):

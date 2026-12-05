@@ -1096,6 +1096,51 @@ class MtpChain(unittest.TestCase):
         self.assertAlmostEqual(with_mtp - without, qwen4_fit.GGUF_MTP_BYTES / 1e9, places=3)               # +0.97 GB, not +2.0 GB
 
 
+class DraftVocab(unittest.TestCase):
+    """The GGUF build's draft head scores the shipped token subset: setup copies data/draft_vocab_qwen4_en.bin to <mtp-rt>/draft_vocab.bin (the engine reads it with --mtp <rt>)."""
+
+    def test_the_shipped_subset_is_the_pinned_file_of_valid_ids(self):
+        name, size, sha = qwen4_family.GGUF_MTP_DRAFT_VOCAB
+        data = (HERE.parent / "data" / name).read_bytes()
+        self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), (size, sha))
+        ids = [int.from_bytes(data[i:i + 4], "little", signed=True) for i in range(0, len(data), 4)]
+        self.assertEqual(len(set(ids)), len(ids))
+        self.assertTrue(all(0 <= i < 248_044 or 248_044 <= i <= 248_076 for i in ids))    # text ids and the 33 control ids; no [PAD248077..] row (an id past the head is read out of bounds)
+
+    def run_copy(self, existing: bytes | None = None, shipped_extra: bytes | None = None, pinned: bytes | None = None):
+        name = qwen4_family.GGUF_MTP_DRAFT_VOCAB[0]
+        with tempfile.TemporaryDirectory() as d:
+            root, rt = Path(d) / "src", Path(d) / "mtp-rt"
+            (root / "data").mkdir(parents=True)
+            rt.mkdir()
+            (root / "data" / name).write_bytes(pinned if pinned is not None else (HERE.parent / "data" / name).read_bytes())
+            if shipped_extra is not None:
+                (root / "data" / "draft_vocab_en.bin").write_bytes(shipped_extra)
+            if existing is not None:
+                (rt / "draft_vocab.bin").write_bytes(existing)
+            with mock.patch.object(setup, "ROOT", root), mock.patch.object(setup, "ok"), mock.patch.object(setup, "warn") as warn:
+                self.assertEqual(setup.qwen4_draft_vocab(rt), rt)
+            out = rt / "draft_vocab.bin"
+            return (out.read_bytes() if out.exists() else None), warn.call_count
+
+    def test_a_runtime_without_a_subset_gets_the_shipped_one(self):
+        got, warned = self.run_copy()
+        self.assertEqual(got, (HERE.parent / "data" / qwen4_family.GGUF_MTP_DRAFT_VOCAB[0]).read_bytes())
+        self.assertEqual(warned, 0)
+
+    def test_a_shipped_flash_next_subset_is_replaced_and_a_hand_made_one_kept(self):
+        old = (1).to_bytes(4, "little") * 3
+        got, _ = self.run_copy(existing=old, shipped_extra=old)
+        self.assertEqual(got, (HERE.parent / "data" / qwen4_family.GGUF_MTP_DRAFT_VOCAB[0]).read_bytes())
+        mine = (7).to_bytes(4, "little") * 5
+        self.assertEqual(self.run_copy(existing=mine)[0], mine)
+
+    def test_a_file_that_is_not_the_pinned_one_is_not_copied(self):
+        got, warned = self.run_copy(pinned=(5).to_bytes(4, "little") * 4)
+        self.assertIsNone(got)
+        self.assertEqual(warned, 1)
+
+
 class GgufRamAndSlots(unittest.TestCase):
     """UD-Q4_K_XL: about 64 GB of RAM is recommended (a warning below it), and the expert slots a card holds are said in words."""
 

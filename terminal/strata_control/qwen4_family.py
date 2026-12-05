@@ -442,6 +442,11 @@ MTP_REPO = "Qwen/Qwen4-35B-A3B"                              # the public repo (
 GGUF_MTP_CHAIN = ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py")
 GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
 GGUF_MTP_PACKED = "mtp-q8_0.gguf"
+#: the draft head's token subset Strata ships for the GGUF builds (every quant): data/<file>, copied by setup to <rt>/draft_vocab.bin, which the engine reads with
+#: `--mtp <rt>` (no flag).  Basalt's base tier (jesdga95/basalt data/draft-vocab/qwen4-mtp.txt, MIT; notices/QWEN4-DRAFT-VOCAB-BASALT-MIT.txt): 40,282 int32 ids, the English/code
+#: subset of data/draft_vocab_en.bin without its 243 [PAD] ids.  RTX 3090, UD-IQ4_XS, interleaved A/B: Miata decode +4.8% / +5.4%, log16k +7.9% / +6.9% over the full head; 64.5 MiB of VRAM.
+GGUF_MTP_DRAFT_VOCAB = ("draft_vocab_qwen4_en.bin", 161_128, "1a8dee4e6d79f06f891d8ed4f5b2a7d959f7e128e31562958c8c6e08e13b8150")
+GGUF_MTP_VOCAB_NAME = "draft_vocab.bin"                      # the name the engine looks for in the --mtp folder
 MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
 GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
 GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
