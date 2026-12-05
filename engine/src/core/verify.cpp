@@ -3129,16 +3129,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
             if (dev_pcie) {
-                // STRATA_VERIFY_DEVICE_PCIE: this group's whole plan now, by the pool's rule, then the PCIe share's copy
-                // into staging (or STRATA_ADAPT_FETCH's slots) on its own stream, beside the shared expert and the VRAM hits
+                // STRATA_VERIFY_DEVICE_PCIE: this group's whole plan now, by the pool's rule (the share's copy follows the
+                // doorbell below, on its own stream, beside the shared expert and the VRAM hits)
                 int32_t* dpl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
                 const int64_t dcapx = (int64_t) max_t_ * K;
-                const int64_t dptr_off = ((4 + (dcapx + 1) + 2 * dcapx) + 1) & ~1ll;
-                unsigned long long* d_ptr2 = (unsigned long long*) (dpl + dptr_off) + dcapx;
-                const unsigned long long* d_dst2 = (const unsigned long long*) (dpl + dst2_off_);
                 const int64_t dper = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                const auto& dlay = strata::kernels::cpu::expert_layout();
-                uint8_t* dstage = staging_ + (size_t) (grp * dper) * dlay.max_blob;
                 DevicePcieArgs a = dpcie_args_;
                 a.ids = ids_ + tb * K;
                 a.n = n * (int) K;
@@ -3159,11 +3154,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const uint32_t dring = (uint32_t) ((l - lb_) * G + grp + 1);
 #endif
                 device_pcie_plan(a, m_dpcie_live_, dpl, m_dpcie_ext_ + (size_t) grp * (size_t) dpcie_ext_words_, dring, cs);
-                cudaEventRecord(dpcie_fork_[grp], cs);
-                cudaStreamWaitEvent(dpcie_cs_, dpcie_fork_[grp], 0);
-                fetch_blobs_grid(d_ptr2, dpl + 2, dstage, (int64_t) dlay.blob_bytes(l), dpcie_blocks_, dpcie_cs_, d_dst2);
-                rebase_ptrs(d_ptr2, dpl + 2, dstage, (int64_t) dlay.blob_bytes(l), dpcie_cs_, d_dst2);
-                cudaEventRecord(dpcie_join_[grp], dpcie_cs_);
             } else if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -3196,6 +3186,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+            }
+            if (dev_pcie) {
+                // STRATA_VERIFY_DEVICE_PCIE: the share's copy from here, after the doorbell: the copy kernel's reads of host
+                // memory fill the link, and the doorbell's atomic on the mapped ring would queue behind them (measured on an
+                // RTX PRO 1000: +0.23 ms a layer with the copy launched before it)
+                int32_t* dpl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                const int64_t dcapx = (int64_t) max_t_ * K;
+                const int64_t dptr_off = ((4 + (dcapx + 1) + 2 * dcapx) + 1) & ~1ll;
+                unsigned long long* d_ptr2 = (unsigned long long*) (dpl + dptr_off) + dcapx;
+                const unsigned long long* d_dst2 = (const unsigned long long*) (dpl + dst2_off_);
+                const int64_t dper = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                const auto& dlay = strata::kernels::cpu::expert_layout();
+                uint8_t* dstage = staging_ + (size_t) (grp * dper) * dlay.max_blob;
+                cudaEventRecord(dpcie_fork_[grp], cs);
+                cudaStreamWaitEvent(dpcie_cs_, dpcie_fork_[grp], 0);
+                fetch_blobs_grid(d_ptr2, dpl + 2, dstage, (int64_t) dlay.blob_bytes(l), dpcie_blocks_, dpcie_cs_, d_dst2);
+                rebase_ptrs(d_ptr2, dpl + 2, dstage, (int64_t) dlay.blob_bytes(l), dpcie_cs_, d_dst2);
+                cudaEventRecord(dpcie_join_[grp], dpcie_cs_);
             }
             if (sh_fork_late) {
                 note_prio_fork(cs);
