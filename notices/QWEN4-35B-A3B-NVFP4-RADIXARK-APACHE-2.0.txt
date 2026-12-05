@@ -1,0 +1,13 @@
+Qwen4-35B-A3B NVFP4 build: RadixArk's checkpoint and Basalt (Apache License 2.0 / MIT)
+=====================================================================================
+
+The NVFP4 build of Qwen4-35B-A3B (strata_control/qwen4_family.py, NVFP4_*) takes its routed experts from
+`RadixArk/Qwen4-35B-A3B-NVFP4` (https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4, revision
+7d83fac3c8f038eebf69d6373e332853fb5001a7), a ModelOpt NVFP4 quantization of `Qwen/Qwen4-35B-A3B`, licensed under the Apache
+License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Setup downloads it on the person's computer and
+terminal/tools/nvfp4_local_pack.py repacks the expert tensors bit for bit into experts.bin (block_nvfp4 rows plus the
+per-expert weight_scale_2 tail). No RadixArk or Qwen weights are part of this repository.
+
+The idea of running these experts on Strata's q4_lite path comes from Basalt (https://github.com/jesdga95/basalt, PR #1263,
+MIT License, Copyright (c) 2026 Jesus Gulfo), which serves the same checkpoint. No Basalt source code is copied by this build:
+the pack tool, its tests and the FP64 reference in engine/tests/cuda/nvfp4_decode_sm120_test.cpp are Strata's own.
