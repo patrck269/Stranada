@@ -7,6 +7,12 @@
     python tools/nvfp4_local_pack.py verify  --model <same dir> --gguf <model.gguf> [--experts 6]
     python tools/iq_pack.py --gguf <model.gguf> --out <pack dir>
 
+Qwen4-35B-A3B (q4_lite) from RadixArk/Qwen4-35B-A3B-NVFP4 (ModelOpt, plain E4M3 block scales): only the routed experts
+come from the checkpoint; the dense layers, head and router are the UD-IQ4_XS trunk view's, the PLE table stays in shard 2:
+    python tools/nvfp4_local_pack.py pack --model <RadixArk dir> --dense-gguf trunk40-UD-IQ4_XS.gguf --out <pack dir> --compat-bf16
+    python tools/nvfp4_local_pack.py verify-pack --model <RadixArk dir> --pack <pack dir>
+The geometry (40 x 256 at 2048 / 512, or Flash-Next's 48 x 512 at 2560 / 640) and the scale form are read from the files.
+
 Nothing of NVIDIA's weights is shipped: the user downloads the checkpoint from NVIDIA's repository and this runs
 locally. What the checkpoint stores, and what is done with it:
 
@@ -518,29 +524,73 @@ class _VGguf:
     data_start = 0
 
 
-def experts_from_checkpoint(model, ck: Checkpoint, n_layers: int = 48, n_exp: int = 512):
-    """Give an iq_pack.Model of the dense-only GGUF the routed experts of the checkpoint as virtual tensors."""
+EXPERT_NAME = "model.language_model.layers.%d.mlp.experts.%d.%s_proj."
+
+
+def expert_rows(ck: Checkpoint, b: str, plain: bool) -> np.ndarray:
+    """One checkpoint expert projection (`b` = its name prefix) as block_nvfp4 rows: plain E4M3 `weight_scale` or the
+    CSF stream pair."""
+    if plain:
+        sc = np.asarray(ck.array(b + "weight_scale", np.uint8))
+    else:
+        sc = csf_decode(np.asarray(ck.array(b + "weight_scale" + CSF_FIXED, np.uint8)),
+                        np.asarray(ck.array(b + "weight_scale" + CSF_EXC, np.uint32)))
+    return nvfp4_blocks(np.asarray(ck.array(b + "weight", np.uint8)), sc)
+
+
+def expert_geometry(model, ck: Checkpoint):
+    """(n_layers, n_exp, {role: (K, rows)} in ggml order, plain_scales) of the routed experts, from the dense GGUF and the
+    checkpoint: Flash-Next 48 x 512 at 2560 / 640 with CSF scales (NVIDIA's FP4-Local), Qwen4-35B-A3B 40 x 256 at
+    2048 / 512 with plain E4M3 `weight_scale` (RadixArk/Qwen4-35B-A3B-NVFP4).  The trunk's routing blocks are the
+    GGUF's (an in-file MTP block is not one: qwen4exp.nextn_predict_layers), and every checkpoint shape must match the
+    GGUF's own expert tensors when it has them (the UD-IQ4_XS trunk view does)."""
+    T = {n: w[1] for n, w in model.where.items()}
+    meta = model.files[0].metadata if getattr(model, "files", None) else {}
+    arch = meta.get("general.architecture", "")
+    n_blocks = int(meta.get(arch + ".block_count", 0) or 0) - int(meta.get(arch + ".nextn_predict_layers", 0) or 0)
+    routers = sorted(int(n.split(".")[1]) for n in T if n.startswith("blk.") and n.endswith(".ffn_gate_inp.weight"))
+    if n_blocks > 0:
+        routers = [b for b in routers if b < n_blocks]
+    if not routers or routers != list(range(len(routers))):
+        raise ValueError("the dense GGUF's routers are not blocks 0..N-1: %s" % routers[:8])
+    n_layers, n_exp = len(routers), int(T["blk.0.ffn_gate_inp.weight"].shape[1])
+    geo, plain = {}, None
+    for role in ("gate", "up", "down"):
+        b = EXPERT_NAME % (0, 0, role)
+        rows, half_k = ck.shape(b + "weight")
+        geo[role] = (2 * int(half_k), int(rows))
+        p = (b + "weight_scale") in ck
+        if not p and (b + "weight_scale" + CSF_FIXED) not in ck:
+            raise ValueError("%sweight_scale: neither plain nor CSF in the checkpoint" % b)
+        if plain is not None and p != plain:
+            raise ValueError("the checkpoint mixes plain and CSF block scales")
+        plain = p
+        if p and ck.shape(b + "weight_scale") != [int(rows), 2 * int(half_k) // 16]:
+            raise ValueError("%sweight_scale is %s, not [%d, %d]" % (b, ck.shape(b + "weight_scale"), rows, 2 * int(half_k) // 16))
+        n = "blk.0.ffn_%s_exps.weight" % role
+        if n in T and [int(v) for v in T[n].shape] != [geo[role][0], geo[role][1], n_exp]:
+            raise ValueError("%s is %s in the GGUF, but the checkpoint's experts are %s x %d" % (n, list(T[n].shape), geo[role], n_exp))
+    if EXPERT_NAME % (n_layers - 1, n_exp - 1, "down") + "weight" not in ck:
+        raise ValueError("the checkpoint has no expert %d of layer %d" % (n_exp - 1, n_layers - 1))
+    return n_layers, n_exp, geo, plain
+
+
+def experts_from_checkpoint(model, ck: Checkpoint):
+    """Give an iq_pack.Model of the dense-only GGUF (or a trunk view whose own experts it replaces) the routed experts of
+    the checkpoint as virtual tensors.  The geometry and the scale form come from expert_geometry."""
     from _paths import gguf_lib
     Q = gguf_lib().GGMLQuantizationType
+    n_layers, n_exp, geo, plain = expert_geometry(model, ck)
     src = next(iter(model.where.values()))[3]
     cache: dict = {}
-    base = "model.language_model.layers.%d.mlp.experts.%d.%s_proj."
+    base = EXPERT_NAME
 
     def layer_role(l, role):
         key = (l, role)
         if key not in cache:
             cache.clear()
-            rows = []
-            for e in range(n_exp):
-                b = base % (l, e, role)
-                dec = csf_decode(np.asarray(ck.array(b + "weight_scale" + CSF_FIXED, np.uint8)),
-                                 np.asarray(ck.array(b + "weight_scale" + CSF_EXC, np.uint32)))
-                rows.append(nvfp4_blocks(np.asarray(ck.array(b + "weight", np.uint8)), dec).reshape(-1))
-            cache[key] = (np.stack(rows),)
+            cache[key] = (np.stack([expert_rows(ck, base % (l, e, role), plain).reshape(-1) for e in range(n_exp)]),)
         return cache[key]
-
-    # shapes in ggml order (ne0 = K, ne1 = rows, ne2 = experts)
-    geo = {"gate": (2560, 640), "up": (2560, 640), "down": (640, 2560)}
 
     class _Mem(_VGguf):                       # a tiny tensor held in memory: iq_pack reads it like any dense one
         pass
@@ -550,8 +600,11 @@ def experts_from_checkpoint(model, ck: Checkpoint, n_layers: int = 48, n_exp: in
             n = "blk.%d.ffn_%s_exps.weight" % (l, role)
             vt = _VTensor(n, [k, rows, n_exp], Q.NVFP4.value, "NVFP4", n_exp * rows * (k // 64) * 36)
             model.where[n] = (_VGguf(), vt, None, src)
-            # the per-expert F32 scales (weight_scale_2 -> .scale, input_scale -> .input_scale), as the converter writes them
+            # the per-expert F32 scales (weight_scale_2 -> .scale, input_scale -> .input_scale), as the converter writes them;
+            # .input_scale only when the checkpoint has it (the engine reads neither from here: the scale tail carries .scale)
             for suffix, key in ((".scale", "weight_scale_2"), (".input_scale", "input_scale")):
+                if suffix == ".input_scale" and base % (l, 0, role) + key not in ck:
+                    continue
                 vals = np.array([ck.array(base % (l, e, role) + key, np.float32).reshape(-1)[0] for e in range(n_exp)], np.float32)
                 sn = "blk.%d.ffn_%s_exps%s" % (l, role, suffix)
                 raw = vals.view(np.uint8)
@@ -571,7 +624,9 @@ def experts_from_checkpoint(model, ck: Checkpoint, n_layers: int = 48, n_exp: in
 
 def cmd_pack(a) -> int:
     """tools/iq_pack.py on the dense-only GGUF, with the experts read from the checkpoint: experts.bin, native_experts.txt,
-    dense.bin, index.txt and the tokenizer, with no 74 GB GGUF in between."""
+    dense.bin, index.txt and the tokenizer, with no 74 GB GGUF in between.  For Qwen4-35B-A3B the "dense" GGUF is the
+    UD-IQ4_XS trunk view (tools/qwen4_split_gguf.py) with --compat-bf16: its dense layers, head and router stay exactly as
+    the q4_lite path reads them, its own IQ4_XS experts are replaced, and the PLE table stays in shard 2 (--ple-gguf)."""
     import iq_pack
     ck = Checkpoint(a.model)
     orig_model = iq_pack.Model
@@ -581,7 +636,7 @@ def cmd_pack(a) -> int:
             super().__init__(first)
             experts_from_checkpoint(self, ck)
     iq_pack.Model = M
-    sys.argv = ["iq_pack.py", "--gguf", a.dense_gguf, "--out", a.out, "--experts-bin"]
+    sys.argv = ["iq_pack.py", "--gguf", a.dense_gguf, "--out", a.out, "--experts-bin"] + (["--compat-bf16"] if a.compat_bf16 else [])
     return iq_pack.main()
 
 
@@ -671,6 +726,49 @@ def cmd_verify(a) -> int:
     return 1 if bad else 0
 
 
+def expert_blob(ck: Checkpoint, l: int, e: int, plain: bool) -> bytes:
+    """One expert's blob as experts.bin holds it: gate | up | down rows of block_nvfp4, then {s_gate, s_up, s_down, 0}."""
+    parts, tail = [], np.zeros(4, np.float32)
+    for i, role in enumerate(("gate", "up", "down")):
+        b = EXPERT_NAME % (l, e, role)
+        parts.append(expert_rows(ck, b, plain).tobytes())
+        tail[i] = ck.array(b + "weight_scale_2", np.float32).reshape(-1)[0]
+    return b"".join(parts) + tail.tobytes()
+
+
+def read_expert_table(path) -> tuple[int, list]:
+    """native_experts.txt -> (n_expert, [(layer, offset, blob_bytes)]) for the experts.bin form (5 or more columns)."""
+    import re
+    text = pathlib.Path(path).read_text(encoding="utf-8")
+    m = re.search(r"\(n_expert (\d+),", text.splitlines()[0])
+    if not m:
+        raise ValueError("%s: no n_expert in the header" % path)
+    rows = [tuple(int(v) for v in (f[0], f[3], f[4])) for f in (ln.split() for ln in text.splitlines()[1:] if ln.strip())]
+    return int(m.group(1)), rows
+
+
+def cmd_verify_pack(a) -> int:
+    """experts.bin against the checkpoint, byte for byte: the first and last expert of the first and last layer plus
+    `--experts` random (layer, expert) pairs, each rebuilt from the checkpoint as the pack writes it (expert_blob)."""
+    ck = Checkpoint(a.model)
+    pack = pathlib.Path(a.pack)
+    n_exp, table = read_expert_table(pack / "native_experts.txt")
+    plain = (EXPERT_NAME % (0, 0, "gate") + "weight_scale") in ck
+    rng = np.random.default_rng(a.seed)
+    picks = [(0, 0), (0, n_exp - 1), (len(table) - 1, 0), (len(table) - 1, n_exp - 1)]
+    picks += [(int(rng.integers(0, len(table))), int(rng.integers(0, n_exp))) for _ in range(a.experts)]
+    bad = 0
+    with open(pack / "experts.bin", "rb") as f:
+        for li, e in picks:
+            l, off, blob = table[li]
+            f.seek(off + e * blob)
+            same = f.read(blob) == expert_blob(ck, l, e, plain)
+            print("  layer %2d expert %3d  %s" % (l, e, "OK" if same else "DIFFERENT"), flush=True)
+            bad += not same
+    print("RESULT:", "identical" if not bad else "MISMATCH")
+    return 1 if bad else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -688,8 +786,14 @@ def main() -> int:
     m.add_argument("--out", required=True)
     pk = sub.add_parser("pack")
     pk.add_argument("--model", required=True)
-    pk.add_argument("--dense-gguf", required=True, help="the output of `convert --dense-only` (or `slim`)")
+    pk.add_argument("--dense-gguf", required=True, help="the output of `convert --dense-only` (or `slim`), or Qwen4's UD-IQ4_XS trunk view")
     pk.add_argument("--out", required=True)
+    pk.add_argument("--compat-bf16", action="store_true", help="iq_pack's --compat-bf16: needed for an Unsloth trunk view (Qwen4-35B-A3B)")
+    vp = sub.add_parser("verify-pack")
+    vp.add_argument("--model", required=True)
+    vp.add_argument("--pack", required=True)
+    vp.add_argument("--experts", type=int, default=8)
+    vp.add_argument("--seed", type=int, default=1)
     pr = sub.add_parser("prepare")
     pr.add_argument("--model", required=True)
     pr.add_argument("--out", required=True)
@@ -701,7 +805,8 @@ def main() -> int:
     v.add_argument("--gguf", required=True)
     v.add_argument("--experts", type=int, default=4)
     a = ap.parse_args()
-    return {"convert": cmd_convert, "ple": cmd_ple, "mtp": cmd_mtp, "slim": cmd_slim, "pack": cmd_pack, "prepare": cmd_prepare, "verify": cmd_verify}[a.cmd](a)
+    return {"convert": cmd_convert, "ple": cmd_ple, "mtp": cmd_mtp, "slim": cmd_slim, "pack": cmd_pack, "prepare": cmd_prepare, "verify": cmd_verify,
+            "verify-pack": cmd_verify_pack}[a.cmd](a)
 
 
 if __name__ == "__main__":

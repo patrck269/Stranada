@@ -1,4 +1,6 @@
 // tests/cuda/nvfp4_decode_sm120_test.cpp - Parity & benchmark for Blackwell sm_120a hardware NVFP4 grouped decode.
+// Shapes: Flash-Next (2560 x 640) and Qwen4-35B-A3B / q4_lite (2048 x 512); the tensor-core and DP4A outputs are also
+// checked against an FP64 host reference of the same blobs and Q8_1 activations (basalt-port B5).
 //
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
@@ -27,11 +29,90 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-void run_case(int n_groups, int entries_per_group, bool bench) {
+// UE4M3 scale byte -> 0.5 * value, as the kernels read it (bit 7 ignored, 0x7F = 0); kFp4 holds 2 * E2M1.
+double ue4m3_half(uint8_t v) {
+    v &= 0x7Fu;
+    if (v == 0u || v == 0x7Fu) return 0.0;
+    const int exp = (v >> 3) & 0x0F, man = v & 0x07;
+    return exp == 0 ? std::ldexp((double) man, -10) : std::ldexp((double) (8 + man), exp - 11);
+}
+constexpr double kFp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// One NVFP4 row of `k` values (k / 64 blocks of [4 UE4M3 | 32 code bytes]; in sub-block j, byte j*8+i holds element
+// j*16+i in its low nibble and j*16+8+i in its high one) dotted with `x` in FP64.
+double nvfp4_row_dot(const uint8_t* row, const double* x, int k) {
+    double acc = 0.0;
+    for (int b = 0; b < k / 64; ++b) {
+        const uint8_t* blk = row + (size_t) b * 36;
+        for (int j = 0; j < 4; ++j) {
+            const double s = ue4m3_half(blk[j]);
+            const uint8_t* qs = blk + 4 + j * 8;
+            const double* xs = x + b * 64 + j * 16;
+            double part = 0.0;
+            for (int i = 0; i < 8; ++i) part += kFp4[qs[i] & 15] * xs[i] + kFp4[qs[i] >> 4] * xs[8 + i];
+            acc += part * s;
+        }
+    }
+    return acc;
+}
+
+// The Q8_1 blocks (36 B: half d, half sum, 32 int8) the kernels read, back to FP64.
+std::vector<double> dequant_q8_1(const std::vector<uint8_t>& q, int n_tok, int n) {
+    std::vector<double> x((size_t) n_tok * n);
+    for (size_t b = 0; b < x.size() / 32; ++b) {
+        uint16_t h = 0;
+        std::memcpy(&h, q.data() + b * 36, 2);
+        const double d = (double) __half2float(__ushort_as_half(h));
+        for (int i = 0; i < 32; ++i) x[b * 32 + i] = d * (double) (int8_t) q[b * 36 + 4 + i];
+    }
+    return x;
+}
+
+// FP64 reference of the grouped NVFP4 expert: out[dst] = down(silu(s_g * gate.x) * (s_u * up.x)) * s_d. The kernels
+// quantize the hidden vector to Q8_1 before the down projection and this does not, so a few 1e-3 of relative error is
+// expected (not bit parity).
+std::vector<double> nvfp4_reference(const strata::kernels::NativeExpertLayout& L, const std::vector<uint8_t>& blobs,
+                                    size_t stride, const std::vector<int32_t>& grp_start, const std::vector<int32_t>& ent_dst,
+                                    const std::vector<int32_t>& ent_tok, const std::vector<double>& x, int total_entries) {
+    const int n = (int) L.n_embd, ff = (int) L.n_ff;
+    std::vector<double> out((size_t) total_entries * n, 0.0), h(ff);
+    for (size_t g = 0; g + 1 < grp_start.size(); ++g) {
+        const uint8_t* bp = blobs.data() + g * stride;
+        float tail[4];
+        std::memcpy(tail, bp + L.tail_off, 16);
+        for (int e = grp_start[g]; e < grp_start[g + 1]; ++e) {
+            const double* xt = x.data() + (size_t) ent_tok[e] * n;
+            for (int r = 0; r < ff; ++r) {
+                const double gg = tail[0] * nvfp4_row_dot(bp + (size_t) r * L.gu_row, xt, n);
+                const double uu = tail[1] * nvfp4_row_dot(bp + L.up_off + (size_t) r * L.gu_row, xt, n);
+                h[r] = gg / (1.0 + std::exp(-gg)) * uu;
+            }
+            double* o = out.data() + (size_t) ent_dst[e] * n;
+            for (int r = 0; r < n; ++r) o[r] = tail[2] * nvfp4_row_dot(bp + L.down_off + (size_t) r * L.d_row, h.data(), ff);
+        }
+    }
+    return out;
+}
+
+double rel_rms_vs(const std::vector<float>& got, const std::vector<double>& ref) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = (double) got[i] - ref[i];
+        num += d * d;
+        den += ref[i] * ref[i];
+    }
+    return den > 0.0 ? std::sqrt(num / den) : INFINITY;
+}
+
+void run_case(int n_embd, int n_ff, int n_groups, int entries_per_group, bool bench) {
     using namespace strata::kernels;
-    constexpr int kN = 2560;
-    constexpr int kFF = 640;
+    const int kN = n_embd;
+    const int kFF = n_ff;
     constexpr int kTypeNVFP4 = 40;
+    if (!native_expert_supported(kTypeNVFP4, kTypeNVFP4, kN, kFF)) {
+        std::printf("  NVFP4 %dx%d SKIP (not compiled in)\n", kN, kFF);
+        return;
+    }
     const NativeExpertLayout L = native_expert_layout(kTypeNVFP4, kTypeNVFP4, kN, kFF);
     const int total_entries = n_groups * entries_per_group;
     const int n_tok = std::max(1, entries_per_group);
@@ -143,13 +224,26 @@ void run_case(int n_groups, int entries_per_group, bool bench) {
         }
         const double rel_rms = den > 0.0 ? std::sqrt(num / den) : 0.0;
         const bool ok = den > 0.0 && std::isfinite(rel_rms) && rel_rms < rel_tol;
-        std::printf("  NVFP4 %s G=%2d E/G=%2d: rel_rms=%.6f max_abs=%.6f %s\n",
-                    path, n_groups, entries_per_group, rel_rms, max_abs, ok ? "OK" : "FAIL");
+        std::printf("  NVFP4 %dx%d %s G=%2d E/G=%2d: rel_rms=%.6f max_abs=%.6f %s\n",
+                    kN, kFF, path, n_groups, entries_per_group, rel_rms, max_abs, ok ? "OK" : "FAIL");
         if (!ok) std::exit(1);
     };
     check("sm120 tensor core", 5e-3);
 
-    // Both grouped layouts route the 640-column down projection to the 8-lane kernel.
+    // Both paths against FP64 (same blobs, the Q8_1 activations the kernels read; the hidden vector unquantized).
+    {
+        std::vector<uint8_t> h_xq((size_t) n_tok * (kN / 32) * 36);
+        ck(cudaMemcpy(h_xq.data(), d_xq, h_xq.size(), cudaMemcpyDeviceToHost), "d2h xq");
+        const std::vector<double> ref64 = nvfp4_reference(L, h_blobs, L.bytes, h_grp_start, h_ent_dst, h_ent_tok,
+                                                          dequant_q8_1(h_xq, n_tok, kN), total_entries);
+        const double r_tc = rel_rms_vs(h_new, ref64), r_dp = rel_rms_vs(h_ref, ref64);
+        const bool ok = std::isfinite(r_tc) && std::isfinite(r_dp) && r_tc < 1e-2 && r_dp < 1e-2;
+        std::printf("  NVFP4 %dx%d vs FP64 G=%2d E/G=%2d: sm120 rel_rms=%.6f dp4a rel_rms=%.6f %s\n",
+                    kN, kFF, n_groups, entries_per_group, r_tc, r_dp, ok ? "OK" : "FAIL");
+        if (!ok) std::exit(1);
+    }
+
+    // The grouped layouts (modes 8 and 7) against mode 0, bit for bit within 1e-5.
     nvfp4_decode_sm120_set_override(0);
     for (int mode : {8, 7}) {
         native_expert_set_mode(mode, 0);
@@ -196,8 +290,8 @@ void run_case(int n_groups, int entries_per_group, bool bench) {
         float ms_new = 0.0f;
         ck(cudaEventElapsedTime(&ms_new, a, b), "elap new");
         ms_new /= iters;
-        std::printf("  BENCH NVFP4 G=%2d E/G=%2d: ref=%.3f ms  sm120_hw=%.3f ms  speedup=%.2fx\n",
-                    n_groups, entries_per_group, ms_ref, ms_new, ms_ref / ms_new);
+        std::printf("  BENCH NVFP4 %dx%d G=%2d E/G=%2d: ref=%.3f ms  sm120_hw=%.3f ms  speedup=%.2fx\n",
+                    kN, kFF, n_groups, entries_per_group, ms_ref, ms_new, ms_ref / ms_new);
         cudaEventDestroy(a);
         cudaEventDestroy(b);
     }
@@ -440,11 +534,15 @@ int main(int argc, char** argv) {
         std::printf("nvfp4_decode_sm120_test: skipping (requires Blackwell sm_120a/sm_121a)\n");
         return 77;
     }
-    run_case(10, 1, bench);
-    run_case(24, 2, bench);
-    run_case(24, 3, bench);
-    run_case(32, 4, bench);
-    run_case(32, 8, bench);
+    // Flash-Next (2560 x 640) and Qwen4-35B-A3B / q4_lite (2048 x 512, basalt-port B5): T=1..8 tokens per expert
+    const int shapes[2][2] = {{2560, 640}, {2048, 512}};
+    for (const auto& s : shapes) {
+        run_case(s[0], s[1], 10, 1, bench);
+        run_case(s[0], s[1], 24, 2, bench);
+        run_case(s[0], s[1], 24, 3, bench);
+        run_case(s[0], s[1], 32, 4, bench);
+        run_case(s[0], s[1], 32, 8, bench);
+    }
 
     // NVFP4 Mission 1 edge cases: s=0.003f, mixed gu/d with unaligned tail (2B shift), Hadamard-folded NVFP4
     run_grouped_pair_case("NVFP4 s=0.003", 40, 40, 2560, 640, 16, 2, 0, 0, 0.003f, 0.003f, 0.003f, false);
@@ -467,6 +565,8 @@ int main(int argc, char** argv) {
     run_grouped_pair_case("IQ1_M/IQ4_NL ff640", 29, 20, 2560, 640, 24, 2, 0, 0, 1.f, 1.f, 1.f, bench);
     run_grouped_pair_case("Q2_0/Q2_0 ff640", 42, 42, 2560, 640, 24, 2, 0, 0, 1.f, 1.f, 1.f, bench);
     run_grouped_pair_case("NVFP4/NVFP4 ff640", 40, 40, 2560, 640, 24, 2, 0, 0, 0.003f, 0.003f, 0.003f, bench);
+    run_grouped_pair_case("NVFP4/NVFP4 q4_lite", 40, 40, 2048, 512, 24, 2, 0, 0, 0.003f, 0.003f, 0.003f, bench);
+    run_grouped_pair_case("NVFP4 q4_lite sh=2", 40, 40, 2048, 512, 16, 2, 2, 0, 0.003f, 0.003f, 0.003f, false);
 
     std::printf("nvfp4_decode_sm120_test: ok\n");
     return 0;

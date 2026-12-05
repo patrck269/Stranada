@@ -155,3 +155,121 @@ def test_checkpoint_names_a_truncated_shard(tmp_path):
     ck = P.Checkpoint(tmp_path)
     with pytest.raises(EOFError):
         ck.raw("t.c")
+
+
+# ------------------------------------------------------------------ Qwen4-35B-A3B: plain-scale ModelOpt experts (RadixArk)
+class _T:
+    """A GGUF tensor info, as iq_pack.Model keeps it."""
+
+    def __init__(self, name, shape, type_name="F32", type_id=0, nbytes=0):
+        self.name, self.shape, self.type_name, self.type_id, self.offset, self._n = name, shape, type_name, type_id, 0, nbytes
+
+    def expected_bytes(self):
+        return self._n
+
+
+class _G:
+    def __init__(self, meta):
+        self.metadata, self.data_start = meta, 0
+
+
+class _FakeTrunk:
+    """The few things experts_from_checkpoint and iq_pack.expert_layout read of a trunk view: 2 routed blocks of 4
+    experts at K 128 / n_ff 64, an in-file MTP block 2 (not a routing layer), and the trunk's own IQ4_XS experts."""
+
+    def __init__(self, path, k=128, ff=64, n_exp=4, gguf_shapes=None):
+        g = _G({"general.architecture": "qwen4exp", "qwen4exp.block_count": 3, "qwen4exp.nextn_predict_layers": 1})
+        self.files, self.where = [g], {}
+        for b in range(3):
+            self.where["blk.%d.ffn_gate_inp.weight" % b] = (g, _T("blk.%d.ffn_gate_inp.weight" % b, [k, n_exp]), None, path)
+            for role, shape in (gguf_shapes or {"gate": [k, ff, n_exp], "up": [k, ff, n_exp], "down": [ff, k, n_exp]}).items():
+                n = "blk.%d.ffn_%s_exps.weight" % (b, role)
+                self.where[n] = (g, _T(n, shape, "IQ4_XS", 23, 1), None, path)
+
+    def bytes(self, name):
+        raise AssertionError("the trunk's own bytes are not read for %s" % name)
+
+
+def _radixark_ckpt(folder, n_layers=2, n_exp=4, k=128, ff=64, input_scale=True, seed=5):
+    """A ModelOpt NVFP4 checkpoint in RadixArk's form: per expert U8 weight [rows, K/2], plain F8_E4M3 weight_scale
+    [rows, K/16], F32 weight_scale_2 and input_scale scalars."""
+    rng = np.random.default_rng(seed)
+    t = {}
+    for l in range(n_layers):
+        for e in range(n_exp):
+            for role, (rows, kk) in (("gate", (ff, k)), ("up", (ff, k)), ("down", (k, ff))):
+                b = P.EXPERT_NAME % (l, e, role)
+                t[b + "weight"] = ("U8", [rows, kk // 2], rng.integers(0, 256, (rows, kk // 2), dtype=np.uint8).tobytes())
+                t[b + "weight_scale"] = ("F8_E4M3", [rows, kk // 16], rng.integers(16, 120, (rows, kk // 16), dtype=np.uint8).tobytes())
+                t[b + "weight_scale_2"] = ("F32", [], np.float32(1e-3 * (1 + l + e)).tobytes())
+                if input_scale:
+                    t[b + "input_scale"] = ("F32", [], np.float32(0.5).tobytes())
+    _write_shard(folder / "model-00001-of-00001.safetensors", t)
+    return P.Checkpoint(folder)
+
+
+def test_qwen4_geometry_from_trunk_and_checkpoint(tmp_path):
+    ck = _radixark_ckpt(tmp_path)
+    n_layers, n_exp, geo, plain = P.expert_geometry(_FakeTrunk(tmp_path / "t.gguf"), ck)
+    assert (n_layers, n_exp, plain) == (2, 4, True)                     # the MTP block 2 is not a routing layer
+    assert geo == {"gate": (128, 64), "up": (128, 64), "down": (64, 128)}
+
+
+def test_qwen4_geometry_refuses_a_checkpoint_of_another_shape(tmp_path):
+    ck = _radixark_ckpt(tmp_path)
+    trunk = _FakeTrunk(tmp_path / "t.gguf", gguf_shapes={"gate": [256, 64, 4], "up": [256, 64, 4], "down": [64, 256, 4]})
+    with pytest.raises(ValueError, match="ffn_gate_exps"):
+        P.expert_geometry(trunk, ck)
+
+
+def test_qwen4_experts_replace_the_trunks_own(tmp_path):
+    pytest.importorskip("_paths").gguf_lib()
+    ck = _radixark_ckpt(tmp_path, input_scale=False)
+    m = P.experts_from_checkpoint(_FakeTrunk(tmp_path / "t.gguf"), ck)
+    t = m.where["blk.1.ffn_down_exps.weight"][1]
+    assert (t.type_name, t.shape) == ("NVFP4", [64, 128, 4])
+    assert t.expected_bytes() == 4 * 128 * (64 // 64) * 36
+    want = np.stack([P.nvfp4_blocks(ck.array(P.EXPERT_NAME % (1, e, "down") + "weight", np.uint8),
+                                    ck.array(P.EXPERT_NAME % (1, e, "down") + "weight_scale", np.uint8)).reshape(-1) for e in range(4)])
+    assert np.array_equal(m.bytes("blk.1.ffn_down_exps.weight"), want.reshape(-1))
+    s = np.frombuffer(m.bytes("blk.1.ffn_up_exps.scale").tobytes(), np.float32)
+    assert np.allclose(s, [1e-3 * (2 + e) for e in range(4)])
+    assert "blk.1.ffn_up_exps.input_scale" not in m.where                # absent in the checkpoint: not invented
+    assert "blk.2.ffn_gate_exps.weight" in m.where and m.where["blk.2.ffn_gate_exps.weight"][1].type_name == "IQ4_XS"
+
+
+def test_qwen4_pack_blob_matches_verify_pack(tmp_path):
+    """What iq_pack writes per expert (its layout from expert_layout, the per-role bytes and the .scale tail) is
+    expert_blob byte for byte, and verify-pack reads it back through native_experts.txt."""
+    pytest.importorskip("_paths").gguf_lib()
+    import iq_pack
+    ck = _radixark_ckpt(tmp_path)
+    src = tmp_path / "t.gguf"
+    m = P.experts_from_checkpoint(_FakeTrunk(src), ck)
+    got = iq_pack.expert_layout(m, src)
+    assert not isinstance(got, str), got
+    layout, text, n_expert, total = got
+    assert n_expert == 4 and len(layout) == 2
+    blob = layout[0][4]
+    assert blob == 3 * 64 * 128 // 64 * 36 + iq_pack.NVFP4_TAIL
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    out = bytearray()
+    for l, _gt, _dt, off, b, ts in layout:
+        parts = [m.bytes(t.name).reshape(n_expert, -1) for t in ts]
+        tail = np.zeros((n_expert, 4), np.float32)
+        for i, r in enumerate(iq_pack.ROLES):
+            tail[:, i] = np.frombuffer(m.bytes("blk.%d.ffn_%s_exps.scale" % (l, r)).tobytes(), np.float32)
+        chunk = np.concatenate(parts + [tail.view(np.uint8)], axis=1)
+        assert off == len(out)
+        for e in range(n_expert):
+            assert chunk[e].tobytes() == P.expert_blob(ck, l, e, True)
+        out += chunk.tobytes()
+    assert len(out) == total
+    (pack / "experts.bin").write_bytes(bytes(out))
+    (pack / "native_experts.txt").write_text(text, encoding="utf-8")
+    ns = type("A", (), {"model": str(tmp_path), "pack": str(pack), "experts": 4, "seed": 3})
+    assert P.cmd_verify_pack(ns) == 0
+    out[layout[1][3] + 3 * blob + 40] ^= 1                                 # one code byte of layer 1, expert 3
+    (pack / "experts.bin").write_bytes(bytes(out))
+    assert P.cmd_verify_pack(ns) == 1
