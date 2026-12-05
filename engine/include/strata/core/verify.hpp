@@ -490,6 +490,26 @@ public:
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
     }
+    /// STRATA_VERIFY_DEVICE_PCIE=1 (opt-in): each layer-group's whole expert plan - the VRAM hits, the PCIe share and
+    /// STRATA_ADAPT_FETCH's admissions - is built on the device right after the router, by the pool's rule
+    /// (strata/core/device_pcie_plan.hpp), and the share's copy into staging starts at once on a side stream beside the
+    /// shared expert and the VRAM hits.  No flag A / flag B waits: the pool reads each entry's tier from mapped memory
+    /// (GpuPlanSink::ext) and only computes its CPU rows.  What the device needs that only the host has: the pinned
+    /// blobs' device aliases and which layers have a PCIe share (`alias`, `pcie_layer`, fixed for the run), and per
+    /// window the share (`ExpertDispatch::pcie_num`), the usage counts and the tier's swaps in flight (uploaded by `run`).
+    /// Before the first window is captured; serial single-GPU windows with pcie_mode 2 only.
+    struct DevicePcieSetup {
+        std::vector<unsigned long long> alias;   ///< [n_layers * n_expert] device alias of each pinned blob (0: none)
+        std::vector<uint8_t> pcie_layer;         ///< [n_layers] ExpertSource::pcie_layer
+        const uint8_t* fetch_pin = nullptr;      ///< host [n_layers * n_expert] (null: none); fixed for the run
+        int tail_rank = 0, min1 = 0, admit = 0;
+        float fetch_min = 1.0f, fetch_margin = 0.5f;
+    };
+    bool set_device_pcie(const ExpertDispatch* d, const DevicePcieSetup& s, std::string& err);
+    bool device_pcie_active() const {
+        return dpcie_ && !device_hits_active() && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
+               adapt_gate_ == nullptr && m_bal_ == nullptr && !peer_autonomous_ && !device_plan_ && sink_.pcie_mode == 2;
+    }
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
     /// each step's GPU work (the plan's arrival, the PCIe part's start, the wait for the CPU's rows; GPU clock), the host
@@ -656,6 +676,24 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
+    // STRATA_VERIFY_DEVICE_PCIE (set_device_pcie)
+    bool dpcie_ = false;
+    const ExpertDispatch* dpcie_d_ = nullptr;      ///< the pool's tables the device mirrors each window
+    DevicePcieArgs dpcie_args_;                     ///< the fixed part of each launch's arguments
+    std::vector<uint8_t> dpcie_layer_;              ///< per layer: ExpertSource::pcie_layer
+    unsigned long long* dpcie_alias_ = nullptr;     ///< device [n_layers * n_expert]
+    float* dpcie_use_ = nullptr;                    ///< device usage mirror (null: the adaptive tier is off)
+    float* dpcie_use_h_ = nullptr;                  ///< its pinned upload buffer
+    uint8_t* dpcie_inflight_ = nullptr;             ///< device mirror of ExpertDispatch::in_flight (null: none)
+    uint8_t* dpcie_inflight_h_ = nullptr;
+    uint8_t* dpcie_pin_ = nullptr;                  ///< device copy of ExpertDispatch::fetch_pin (null: none)
+    int32_t* h_dpcie_live_ = nullptr; int32_t* m_dpcie_live_ = nullptr;   ///< mapped: [0] the share of 256
+    int32_t* h_dpcie_ext_ = nullptr; int32_t* m_dpcie_ext_ = nullptr;     ///< mapped: the pool's view, one block per group
+    int64_t dpcie_ext_words_ = 0;
+    cudaStream_t dpcie_cs_ = nullptr;               ///< the share's copy beside the layer's VRAM work
+    cudaEvent_t dpcie_fork_[2] = {}, dpcie_join_[2] = {};
+    int dpcie_blocks_ = 0;                          ///< the copy's grid (STRATA_VERIFY_DEVICE_PCIE_BLOCKS)
+    bool dpcie_upload(std::string& err);            ///< run(): the share, the usage and the swaps in flight, before the launch
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)

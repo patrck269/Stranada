@@ -1,6 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_nibble.hpp"
+#include "strata/core/device_pcie_plan.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -5726,6 +5727,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
+    // STRATA_VERIFY_DEVICE_PCIE_CHECK=1: the usage row before this window's counts, for the replay of the device's plan below
+    static const bool dpcie_check = strata::core::device_pcie_env_on(std::getenv("STRATA_VERIFY_DEVICE_PCIE_CHECK"));
+    static thread_local std::vector<float> dpcie_use0;
+    if (dpcie_check && d.plan != nullptr && d.plan->ext != nullptr && !d.usage.empty())
+        dpcie_use0.assign(d.usage.begin() + (ptrdiff_t) ((size_t) d.layers * (size_t) d.n_expert),
+                          d.usage.begin() + (ptrdiff_t) ((size_t) (d.layers + 1) * (size_t) d.n_expert));
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
@@ -5733,7 +5740,86 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
-    if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+    if (d.plan != nullptr && d.plan->ext != nullptr && n <= kMaxWindowEntries) {
+        // STRATA_VERIFY_DEVICE_PCIE: the device planned this layer-group by the rule of the branch below (the VRAM hits, the
+        // PCIe share, STRATA_ADAPT_FETCH's admissions; strata/core/device_pcie_plan.hpp) and copies the share itself.  The
+        // pool takes each entry's tier, mirrors the admissions the device already made in its table, and publishes nothing.
+        int32_t* X = d.plan->ext;
+        const int64_t capx = d.plan->ext_capx;
+        if ((uint32_t) X[0] != d.plan->ext_ring) {
+            d.failed = true;
+            d.fail = "the device's expert plan for this layer was not published (STRATA_VERIFY_DEVICE_PCIE)";
+            d.fail_layer = d.layers;
+            return;
+        }
+        const int32_t* xk = strata::core::dpcie::ext_kind(X);
+        for (int64_t i = 0; i < n; ++i) kind[i] = xk[i];
+        const int fetches = X[1], nadm = X[2];
+        const int32_t* adm = strata::core::dpcie::ext_adm(X, capx);
+        const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
+        if (dpcie_check) {   // the host replay on the pool's own tables (the residency row before these admissions)
+            static thread_local std::vector<int32_t> res_row, plan_buf, ext_buf;
+            static thread_local std::vector<unsigned long long> alias_row;
+            static const bool min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
+            res_row.assign(d.host_res + lb, d.host_res + lb + (size_t) d.n_expert);
+            alias_row.assign((size_t) d.n_expert, 0ull);
+            for (int64_t e = 0; e < d.n_expert; ++e)
+                if (d.src->pinned(d.layers, e)) alias_row[(size_t) e] = (unsigned long long) (uintptr_t) d.src->device_alias(d.layers, e);
+            strata::core::DevicePcieArgs a;
+            a.ids = ids;
+            a.n = (int) n;
+            a.k = (int) k;
+            a.n_expert = d.n_expert;
+            a.res = res_row.data();
+            a.use = d.usage.empty() ? nullptr : dpcie_use0.data();
+            a.alias = alias_row.data();
+            a.in_flight = d.in_flight.empty() ? nullptr : d.in_flight.data() + lb;
+            a.fetch_pin = d.fetch_pin != nullptr ? d.fetch_pin + lb : nullptr;
+            a.cache_base = (uintptr_t) d.cache_base;
+            a.slot_off = reinterpret_cast<const unsigned long long*>(d.cache_slot_off);
+            a.blob = d.cache_blob;
+            a.pcie_num = d.pcie_num;
+            a.pcie_layer = d.src->pcie_layer(d.layers) ? 1 : 0;
+            a.tail_rank = d.peer == nullptr && d.remote_count == 0 ? tail_skip_rank() : 0;
+            a.min1 = min1 ? 1 : 0;
+            a.admit = d.fetch_can(d.layers) ? 1 : 0;
+            a.fetch_min = d.fetch_min;
+            a.fetch_margin = d.fetch_margin;
+            a.staging_cap = (int) d.plan->staging_cap;
+            a.capx = capx;
+            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            a.dst2_off = (ptr_off + 4 * capx + (capx + 1) + 1 + 1) & ~1ll;
+            plan_buf.assign((size_t) (a.dst2_off + 2 * 64 + 16), 0);
+            ext_buf.assign((size_t) strata::core::dpcie::ext_words(capx), 0);
+            bool same = strata::core::build_device_pcie_plan(a, plan_buf.data(), ext_buf.data(), d.plan->ext_ring);
+            for (int w = 1; same && w < 6; ++w) same = ext_buf[(size_t) w] == X[w];
+            for (int64_t i = 0; same && i < n; ++i) same = ext_buf[(size_t) (strata::core::dpcie::kHdr + i)] == xk[i];
+            for (int j = 0; same && j < 3 * nadm; ++j) same = ext_buf[(size_t) (strata::core::dpcie::kHdr + capx + j)] == adm[j];
+            ++d.dpcie_checked;
+            if (!same) {
+                if (++d.dpcie_mismatch <= 8) {
+                    std::fprintf(stderr, "strata: STRATA_VERIFY_DEVICE_PCIE_CHECK: layer %lld (%lld entries): device share %d adm %d tail %d "
+                                         "fetch_on %d misses %d, host replay share %d adm %d tail %d fetch_on %d misses %d\n",
+                                 (long long) d.layers, (long long) n, X[1], X[2], X[3], X[4], X[5], ext_buf[1], ext_buf[2],
+                                 ext_buf[3], ext_buf[4], ext_buf[5]);
+                }
+            }
+            if ((d.dpcie_checked & 8191) == 0)
+                std::fprintf(stderr, "strata: STRATA_VERIFY_DEVICE_PCIE_CHECK: %lld layer-groups replayed on the host, %lld differ\n",
+                             (long long) d.dpcie_checked, (long long) d.dpcie_mismatch);
+        }
+        d.pcie_experts += fetches;
+        d.tail_experts += X[3];
+        if (X[4] != 0 && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
+        for (int j = 0; j < nadm && d.res_mut != nullptr; ++j) {   // the device's table has them already: no res_dirty
+            const int32_t e = adm[3 * j], v = adm[3 * j + 1], slot = adm[3 * j + 2];
+            d.res_mut[lb + (size_t) v] = -1;   // kNotResident
+            d.res_mut[lb + (size_t) e] = slot;
+            ++d.fetch_admitted;
+            if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+        }
+        X[0] = 0;   // read: a window that does not plan this group again is caught above
+    } else if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like

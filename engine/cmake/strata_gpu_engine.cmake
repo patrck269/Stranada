@@ -1153,6 +1153,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(resident_plan_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(resident_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME resident_plan_parity COMMAND resident_plan_parity)
+  # STRATA_VERIFY_DEVICE_PCIE: the device-built plan (VRAM hits, PCIe share, admissions) against its host replay of the pool's rule
+  add_executable(device_pcie_plan_parity src/kernels/device_pcie_plan_parity.cpp)
+  target_include_directories(device_pcie_plan_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(device_pcie_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME device_pcie_plan_parity COMMAND device_pcie_plan_parity)
+  set_tests_properties(device_pcie_plan_parity PROPERTIES SKIP_RETURN_CODE 77)
   # #783 PR-g: the multi-token hyper-connection read/write (exact-T projections under them) against the single-token calls
   add_executable(gr_multi_parity src/kernels/gr_multi_parity.cpp)
   target_include_directories(gr_multi_parity PRIVATE ${_strata_gpu_include_directories})

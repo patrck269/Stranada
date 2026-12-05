@@ -65,6 +65,12 @@ void resident_hits_plan(const int32_t*, int, int, const int32_t*, int, const uin
                         long long, int32_t*, long long, void*) {
     strata::metal_engine::missing("strata::kernels::resident_hits_plan");
 }
+void device_pcie_plan(const strata::core::DevicePcieArgs&, const int32_t*, int32_t*, int32_t*, uint32_t, void*) {
+    strata::metal_engine::missing("strata::kernels::device_pcie_plan");
+}
+void fetch_blobs_grid(const unsigned long long*, const int32_t*, uint8_t*, int64_t, int, void*, const unsigned long long*) {
+    strata::metal_engine::missing("strata::kernels::fetch_blobs_grid");
+}
 void route_tail_renorm(const int32_t*, float*, const int32_t*, int, int, int, int, void*) {
     strata::metal_engine::missing("strata::kernels::route_tail_renorm");
 }

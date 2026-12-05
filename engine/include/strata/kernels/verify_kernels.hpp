@@ -14,6 +14,7 @@
 // Everything that varies per window (token ids, `n_keep`) is read from DEVICE memory so the kernels can be captured.
 #pragma once
 
+#include "strata/core/device_pcie_plan.hpp"
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
@@ -155,6 +156,17 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
+/// STRATA_VERIFY_DEVICE_PCIE (CUDA / HIP): one layer-group's whole expert plan - VRAM hits, the PCIe share and
+/// STRATA_ADAPT_FETCH's admissions - by the pool's rule, into `plan` (the pool's layout, dst2 at `a.dst2_off`), the
+/// usage and residency rows updated, and the pool's view (each entry's tier, the admissions) into the mapped `ext`
+/// (strata/core/device_pcie_plan.hpp, whose `build_device_pcie_plan` is the host replay).  `pcie_num_mapped`: the share
+/// read at run time (a captured graph keeps running as PcieAuto moves it); null: `a.pcie_num`.
+void device_pcie_plan(const strata::core::DevicePcieArgs& a, const int32_t* pcie_num_mapped, int32_t* plan, int32_t* ext,
+                      uint32_t ring, void* stream);
+/// fetch_blobs with its grid chosen (`blocks` <= 0: fetch_blobs's 384): the device-planned share's copy runs on a side
+/// stream beside the layer's VRAM hits, and a smaller grid leaves them the SMs.
+void fetch_blobs_grid(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int blocks,
+                      void* stream, const unsigned long long* dst2);
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
 /// weights so their sum equals the row's original router weight sum.

@@ -869,6 +869,13 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
+    if (dpcie_cs_) { cudaStreamSynchronize(dpcie_cs_); cudaStreamDestroy(dpcie_cs_); }
+    for (cudaEvent_t e : {dpcie_fork_[0], dpcie_fork_[1], dpcie_join_[0], dpcie_join_[1]})
+        if (e) cudaEventDestroy(e);
+    for (void* p : {(void*) dpcie_alias_, (void*) dpcie_use_, (void*) dpcie_inflight_, (void*) dpcie_pin_})
+        if (p) cudaFree(p);
+    for (void* p : {(void*) dpcie_use_h_, (void*) dpcie_inflight_h_, (void*) h_dpcie_live_, (void*) h_dpcie_ext_})
+        if (p) cudaFreeHost(p);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
@@ -1737,6 +1744,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
     // the same as without them.
     const bool dev_hits = !batch_rec_ && device_hits_active();
+    const bool dev_pcie = !batch_rec_ && device_pcie_active();   // STRATA_VERIFY_DEVICE_PCIE: the whole plan on the device
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -3120,7 +3128,43 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
-            if (dev_hits)
+            if (dev_pcie) {
+                // STRATA_VERIFY_DEVICE_PCIE: this group's whole plan now, by the pool's rule, then the PCIe share's copy
+                // into staging (or STRATA_ADAPT_FETCH's slots) on its own stream, beside the shared expert and the VRAM hits
+                int32_t* dpl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                const int64_t dcapx = (int64_t) max_t_ * K;
+                const int64_t dptr_off = ((4 + (dcapx + 1) + 2 * dcapx) + 1) & ~1ll;
+                unsigned long long* d_ptr2 = (unsigned long long*) (dpl + dptr_off) + dcapx;
+                const unsigned long long* d_dst2 = (const unsigned long long*) (dpl + dst2_off_);
+                const int64_t dper = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                const auto& dlay = strata::kernels::cpu::expert_layout();
+                uint8_t* dstage = staging_ + (size_t) (grp * dper) * dlay.max_blob;
+                DevicePcieArgs a = dpcie_args_;
+                a.ids = ids_ + tb * K;
+                a.n = n * (int) K;
+                a.k = (int) K;
+                a.n_expert = (int) g.n_expert;
+                a.res = const_cast<int32_t*>(hits_.d_res) + l * g.n_expert;
+                a.use = dpcie_use_ != nullptr ? dpcie_use_ + l * g.n_expert : nullptr;
+                a.alias = dpcie_alias_ + l * g.n_expert;
+                a.in_flight = dpcie_inflight_ != nullptr ? dpcie_inflight_ + l * g.n_expert : nullptr;
+                a.fetch_pin = dpcie_pin_ != nullptr ? dpcie_pin_ + l * g.n_expert : nullptr;
+                a.pcie_layer = dpcie_layer_[(size_t) l];
+                a.staging_cap = (int) dper;
+                a.capx = dcapx;
+                a.dst2_off = dst2_off_;
+#ifdef STRATA_WITH_LOOP
+                const uint32_t dring = (uint32_t) ((int64_t) sidx * G + grp + 1);
+#else
+                const uint32_t dring = (uint32_t) ((l - lb_) * G + grp + 1);
+#endif
+                device_pcie_plan(a, m_dpcie_live_, dpl, m_dpcie_ext_ + (size_t) grp * (size_t) dpcie_ext_words_, dring, cs);
+                cudaEventRecord(dpcie_fork_[grp], cs);
+                cudaStreamWaitEvent(dpcie_cs_, dpcie_fork_[grp], 0);
+                fetch_blobs_grid(d_ptr2, dpl + 2, dstage, (int64_t) dlay.blob_bytes(l), dpcie_blocks_, dpcie_cs_, d_dst2);
+                rebase_ptrs(d_ptr2, dpl + 2, dstage, (int64_t) dlay.blob_bytes(l), dpcie_cs_, d_dst2);
+                cudaEventRecord(dpcie_join_[grp], dpcie_cs_);
+            } else if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
@@ -3327,7 +3371,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
-            if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
+            if (dev_pcie) {
+                // STRATA_VERIFY_DEVICE_PCIE: pre() planned this group on the device; nothing to wait for
+            } else if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
@@ -3348,7 +3394,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+            if (dev_pcie) cudaStreamWaitEvent(cs, dpcie_join_[grp], 0);   // the share's copy (pre()) has landed
+            else if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
 #ifdef STRATA_WITH_LOOP
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
@@ -3356,7 +3403,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
 #endif
             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+            if (!dev_pcie && sink_.pcie_mode == 2) {               // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
@@ -4474,6 +4521,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     prelaunched_ = 0;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
+    if (!pre && device_pcie_active() && !dpcie_upload(err)) return false;   // STRATA_VERIFY_DEVICE_PCIE: the pool's tables
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
     if (!capture(T, err) || !capture_commit(err)) return false;
@@ -4773,7 +4821,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             bal_np_[bi] = bal_ok_[bi] ? sink_.counts[2] : 0;
             sink_.cpu_jobs = 0;
         }
-        if (!sink_.device_hits_only && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (!sink_.device_hits_only && sink_.ext == nullptr && *(volatile uint32_t*) h_flagA_ != want) {   // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
@@ -5075,6 +5123,11 @@ void Verifier::set_plan_slot(int grp) {
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
+    // STRATA_VERIFY_DEVICE_PCIE: the device's plan of this group (its view for the pool), and the ring it wrote with it
+    sink_.ext = !last_batch_ && device_pcie_active() && h_dpcie_ext_ != nullptr
+                    ? h_dpcie_ext_ + (size_t) grp * (size_t) dpcie_ext_words_ : nullptr;
+    sink_.ext_capx = cap;
+    sink_.ext_ring = cur_layer_ + 1;
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
@@ -5138,6 +5191,106 @@ void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
     strata_store_fence();
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+}
+
+// STRATA_VERIFY_DEVICE_PCIE (verify.hpp): the tables the plan kernel reads, the mapped words it writes for the pool, and
+// the stream its share's copy runs on.  A failure leaves the switch off (the destructor frees what was allocated).
+bool Verifier::set_device_pcie(const ExpertDispatch* d, const DevicePcieSetup& s, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) d; (void) s;
+    err = "not on Metal";
+    return false;
+#else
+    if (d == nullptr || g_ == nullptr || ss_ == nullptr || hits_.d_res == nullptr || hits_.cache_base == nullptr ||
+        staging_ == nullptr || plan_ == nullptr) {
+        err = "this verifier has no expert cache table, staging or device plan";
+        return false;
+    }
+    const OnDevice on(device_);
+    const int64_t L = g_->n_layers, NE = g_->n_expert;
+    const size_t LE = (size_t) (L * NE);
+    const int64_t capx = (int64_t) max_t_ * ss_->k;
+    if (NE > dpcie::kMaxExpert || capx > dpcie::kMaxEntries) {
+        err = "the plan kernel takes at most " + std::to_string(dpcie::kMaxExpert) + " experts and " +
+              std::to_string(dpcie::kMaxEntries) + " entries a window";
+        return false;
+    }
+    if (s.alias.size() != LE || s.pcie_layer.size() != (size_t) L) {
+        err = "the alias / PCIe-layer tables do not match the model";
+        return false;
+    }
+    bool ok = cudaMalloc((void**) &dpcie_alias_, LE * 8) == cudaSuccess &&
+              cudaMemcpy(dpcie_alias_, s.alias.data(), LE * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok && !d->usage.empty())
+        ok = cudaMalloc((void**) &dpcie_use_, LE * 4) == cudaSuccess &&
+             cudaHostAlloc((void**) &dpcie_use_h_, LE * 4, cudaHostAllocDefault) == cudaSuccess;
+    if (ok && !d->in_flight.empty())
+        ok = cudaMalloc((void**) &dpcie_inflight_, LE) == cudaSuccess &&
+             cudaHostAlloc((void**) &dpcie_inflight_h_, LE, cudaHostAllocDefault) == cudaSuccess;
+    if (ok && s.fetch_pin != nullptr)
+        ok = cudaMalloc((void**) &dpcie_pin_, LE) == cudaSuccess &&
+             cudaMemcpy(dpcie_pin_, s.fetch_pin, LE, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok && slot_off_d_ == nullptr && hits_.slot_off != nullptr && hits_.n_slots > 0)
+        ok = cudaMalloc((void**) &slot_off_d_, (size_t) hits_.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
+             cudaMemcpy(slot_off_d_, hits_.slot_off, (size_t) hits_.n_slots * sizeof(unsigned long long),
+                        cudaMemcpyHostToDevice) == cudaSuccess;
+    dpcie_ext_words_ = dpcie::ext_words(capx);
+    if (ok)
+        ok = mapped(64, (void**) &h_dpcie_live_, (void**) &m_dpcie_live_) &&
+             mapped((size_t) (2 * dpcie_ext_words_) * 4, (void**) &h_dpcie_ext_, (void**) &m_dpcie_ext_);
+    int prio_lo = 0, prio_hi = 0;
+    if (ok)
+        ok = cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess &&
+             cudaStreamCreateWithPriority(&dpcie_cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
+    for (int i = 0; i < 2 && ok; ++i)
+        ok = cudaEventCreateWithFlags(&dpcie_fork_[i], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&dpcie_join_[i], cudaEventDisableTiming) == cudaSuccess;
+    if (!ok) {
+        err = std::string("its device tables could not be allocated: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    dpcie_args_ = DevicePcieArgs{};
+    dpcie_args_.cache_base = (uintptr_t) hits_.cache_base;
+    dpcie_args_.slot_off = slot_off_d_;
+    dpcie_args_.blob = hits_.blob;
+    dpcie_args_.tail_rank = s.tail_rank;
+    dpcie_args_.min1 = s.min1;
+    dpcie_args_.admit = s.admit;
+    dpcie_args_.fetch_min = s.fetch_min;
+    dpcie_args_.fetch_margin = s.fetch_margin;
+    dpcie_layer_ = s.pcie_layer;
+    int sms = 0;
+    (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_);
+    const char* b = std::getenv("STRATA_VERIFY_DEVICE_PCIE_BLOCKS");
+    dpcie_blocks_ = b != nullptr && std::atoi(b) > 0 ? std::atoi(b) : std::max(8, 2 * sms);
+    dpcie_d_ = d;
+    dpcie_ = true;
+    return true;
+#endif
+}
+
+// Before each window: the share PcieAuto settled on, and the pool's usage counts and swaps in flight as they stand now
+// (the device then adds this window's counts itself, as the pool does, so both see the same numbers at every layer).
+bool Verifier::dpcie_upload(std::string& err) {
+    const ExpertDispatch& d = *dpcie_d_;
+    *(volatile int32_t*) h_dpcie_live_ = d.pcie_num;
+    const size_t LE = (size_t) (g_->n_layers * g_->n_expert);
+    cudaError_t e = cudaSuccess;
+    if (dpcie_use_ != nullptr && d.usage.size() == LE) {
+        std::memcpy(dpcie_use_h_, d.usage.data(), LE * 4);
+        e = cudaMemcpyAsync(dpcie_use_, dpcie_use_h_, LE * 4, cudaMemcpyHostToDevice, cs_);
+    }
+    if (e == cudaSuccess && dpcie_inflight_ != nullptr && d.in_flight.size() == LE) {
+        std::memcpy(dpcie_inflight_h_, d.in_flight.data(), LE);
+        e = cudaMemcpyAsync(dpcie_inflight_, dpcie_inflight_h_, LE, cudaMemcpyHostToDevice, cs_);
+    }
+    if (e != cudaSuccess) {
+        err = std::string("verify: STRATA_VERIFY_DEVICE_PCIE's table upload failed: ") + cudaGetErrorString(e);
+        return false;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
+    return true;
 }
 
 void Verifier::ensure_head_logits(int T) {

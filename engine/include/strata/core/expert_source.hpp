@@ -425,6 +425,12 @@ struct GpuPlanSink {
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    /// STRATA_VERIFY_DEVICE_PCIE: the device planned this group's layer (VRAM hits, PCIe share, admissions) and
+    /// published the pool's view here (mapped; strata/core/device_pcie_plan.hpp's ext words): the pool takes each
+    /// entry's tier from it, mirrors the admissions into its residency table, and publishes no plan.  Null: the pool plans.
+    int32_t* ext = nullptr;
+    int64_t ext_capx = 0;   ///< the ext block's entry capacity (its admissions follow the tiers)
+    uint32_t ext_ring = 0;  ///< the ring word the device wrote with this group's plan (the host clears it once read)
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
@@ -699,6 +705,9 @@ struct ExpertDispatch {
     int64_t fetch_admitted = 0;
     bool fetch_log_on = false;          ///< STRATA_ADAPT_FETCH_VERIFY: keep the admissions for a read-back
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
+    /// STRATA_VERIFY_DEVICE_PCIE_CHECK=1: layer-groups whose device plan (GpuPlanSink::ext) the pool replayed with
+    /// strata::core::build_device_pcie_plan on its own tables, and those whose tiers, share or admissions differed
+    int64_t dpcie_checked = 0, dpcie_mismatch = 0;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).

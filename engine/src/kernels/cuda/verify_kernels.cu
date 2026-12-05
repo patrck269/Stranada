@@ -2588,4 +2588,277 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 }
 #endif
 
+// ---- STRATA_VERIFY_DEVICE_PCIE: a layer-group's whole expert plan on the device (strata/core/device_pcie_plan.hpp is the
+// contract and its host replay; device_pcie_plan_parity compares the two word for word).  One block: the entries' first
+// occurrences and ranks in parallel, the pool's serial rule over the few distinct experts on thread 0, the entries'
+// places in parallel again, and for STRATA_ADAPT_FETCH the victims ranked in parallel over the layer's experts.
+namespace {
+constexpr int kDpNT = strata::core::dpcie::kMaxEntries;
+
+__device__ __forceinline__ unsigned long long dp_slot_addr(const strata::core::DevicePcieArgs& a, int32_t slot) {
+    return (unsigned long long) a.cache_base +
+           (a.slot_off != nullptr ? a.slot_off[slot] : (unsigned long long) slot * (unsigned long long) a.blob);
+}
+
+__global__ void __launch_bounds__(kDpNT) device_pcie_plan_kernel(strata::core::DevicePcieArgs a,
+                                                                 const volatile int32_t* pcie_num_p, int32_t* __restrict__ pl,
+                                                                 int32_t* ext, uint32_t ring) {
+    using strata::core::dpcie::kHdr;
+    constexpr int NT = kDpNT;
+    __shared__ int32_t s_ids[NT], s_first[NT], s_rank[NT], s_q[NT];
+    __shared__ int32_t s_dq[NT], s_kd[NT], s_cnt[NT], s_minr[NT], s_off[NT], s_slot[NT], s_mq[NT];
+    __shared__ float s_use[NT];
+    __shared__ uint8_t s_pick[NT];
+    __shared__ int32_t s_fq[64], s_cq[64], s_vic[64];
+    __shared__ uint8_t s_mark[strata::core::dpcie::kMaxExpert];
+    __shared__ float s_vu[strata::core::dpcie::kMaxExpert];
+    __shared__ int s_nd, s_fetch_on, s_fetches, s_nc, s_nelig;
+    const int tid = threadIdx.x, n = a.n, k = a.k, NE = a.n_expert;
+    const long long capx = a.capx;
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    unsigned long long* ptr2 = ptr + capx;
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    unsigned long long* dst2 = (unsigned long long*) (pl + a.dst2_off);
+    int32_t* kind = ext + kHdr;
+    int32_t* adm = ext + kHdr + capx;
+
+    // each entry's first occurrence and its rank among its expert's entries
+    const int32_t my_e = tid < n ? a.ids[tid] : -1;
+    if (tid < n) s_ids[tid] = my_e;
+    __syncthreads();
+    if (tid < n) {
+        int first = tid, rank = 0;
+        for (int j = 0; j < tid; ++j)
+            if (s_ids[j] == my_e) {
+                if (first == tid) first = j;
+                ++rank;
+            }
+        s_first[tid] = first;
+        s_rank[tid] = rank;
+    }
+    __syncthreads();
+    if (tid == 0) {   // the distinct experts in routing order
+        int nd = 0;
+        for (int i = 0; i < n; ++i)
+            if (s_first[i] == i) {
+                s_q[i] = nd;
+                s_dq[nd++] = i;
+            }
+        s_nd = nd;
+    }
+    __syncthreads();
+    const int nd = s_nd;
+    if (tid < n && s_first[tid] != tid) s_q[tid] = s_q[s_first[tid]];   // (reads a first entry's word only)
+    if (tid < nd) {   // per distinct expert: rows, lowest rank, slot, and its usage after the window's counts
+        const int i0 = s_dq[tid];
+        const int32_t e = s_ids[i0];
+        int cnt = 0, minr = 99;
+        for (int i = i0; i < n; ++i)
+            if (s_first[i] == i0) {
+                ++cnt;
+                const int r = i % k;
+                minr = r < minr ? r : minr;
+            }
+        const bool ok = e >= 0 && e < NE;
+        s_cnt[tid] = cnt;
+        s_minr[tid] = minr;
+        s_slot[tid] = ok ? a.res[e] : -1;
+        float u = 0.0f;
+        if (ok && a.use != nullptr) {   // the pool's += 1.0f per entry, in the same order for each expert
+            u = a.use[e];
+            for (int r = 0; r < cnt; ++r) u = __fadd_rn(u, 1.0f);
+            a.use[e] = u;
+        }
+        s_use[tid] = u;
+    }
+    __syncthreads();
+    if (tid == 0) {   // the pool's rule, serially
+        const int pnum = pcie_num_p != nullptr ? *pcie_num_p : a.pcie_num;
+        int nmiss = 0, ntail = 0;
+        for (int q = 0; q < nd; ++q) {
+            const int32_t e = s_ids[s_dq[q]];
+            s_kd[q] = -1;
+            if (e >= 0 && e < NE && s_slot[q] < 0) ++nmiss;
+        }
+        if (a.tail_rank > 0)
+            for (int q = 0; q < nd; ++q) {
+                const int32_t e = s_ids[s_dq[q]];
+                if (e < 0 || e >= NE || s_minr[q] < a.tail_rank || s_slot[q] >= 0) continue;
+                s_kd[q] = -2;
+                --nmiss;
+                ++ntail;
+            }
+        const bool pcie_ok = pnum > 0 && a.pcie_layer != 0;
+        int m = pcie_ok ? (nmiss * pnum) >> 8 : 0;
+        if (a.min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
+        const bool fetch_on = m > 0 && a.admit != 0 && a.use != nullptr;
+        if (fetch_on) {   // the m most-routed pinned misses (a stable sort, descending)
+            int nm = 0;
+            for (int q = 0; q < nd; ++q) {
+                s_pick[q] = 0;
+                const int32_t e = s_ids[s_dq[q]];
+                if (s_kd[q] != -2 && e >= 0 && e < NE && s_slot[q] < 0 && a.alias[e] != 0) {
+                    int j = nm++;
+                    while (j > 0 && s_use[q] > s_use[s_mq[j - 1]]) {
+                        s_mq[j] = s_mq[j - 1];
+                        --j;
+                    }
+                    s_mq[j] = q;
+                }
+            }
+            for (int j = 0; j < m && j < nm; ++j) s_pick[s_mq[j]] = 1;
+        }
+        int miss_rank = 0, fetches = 0;
+        for (int q = 0; q < nd; ++q) {
+            if (s_kd[q] == -2) continue;
+            const int32_t e = s_ids[s_dq[q]];
+            if (e < 0 || e >= NE) continue;
+            if (s_slot[q] >= 0) {
+                s_kd[q] = 0;
+                continue;
+            }
+            if ((fetch_on ? s_pick[q] != 0 : miss_rank >= nmiss - m) && fetches < a.staging_cap && fetches < 64 &&
+                a.alias[e] != 0) {
+                s_kd[q] = 1;
+                s_fq[fetches++] = q;
+            }
+            ++miss_rank;
+        }
+        int groups = 0, entries = 0;   // the VRAM groups in routing order, then the PCIe groups
+        for (int q = 0; q < nd; ++q) {
+            if (s_kd[q] != 0) continue;
+            ptr[groups] = dp_slot_addr(a, s_slot[q]);
+            start[groups] = entries;
+            s_off[q] = entries;
+            entries += s_cnt[q];
+            ++groups;
+        }
+        start[groups] = entries;
+        for (int f = 0; f < fetches; ++f) {
+            const int q = s_fq[f];
+            ptr2[f] = a.alias[s_ids[s_dq[q]]];
+            start2[f] = entries;
+            s_off[q] = entries;
+            entries += s_cnt[q];
+            dst2[f] = 0ull;
+        }
+        start2[fetches] = entries;
+        counts[0] = groups;
+        counts[1] = entries;
+        counts[2] = fetches;
+        ext[1] = fetches;
+        ext[2] = 0;
+        ext[3] = ntail;
+        ext[4] = fetch_on ? 1 : 0;
+        ext[5] = nmiss;
+        ext[6] = 0;
+        ext[7] = 0;
+        s_fetches = fetches;
+        s_fetch_on = fetch_on ? 1 : 0;
+    }
+    __syncthreads();
+    if (tid < n) {   // each entry's tier for the pool, and its place in its group
+        const int q = s_q[tid];
+        const int kd = s_kd[q];
+        kind[tid] = kd;
+        if (kd == 0 || kd == 1) {
+            const int pos = s_off[q] + s_rank[tid];
+            dst[pos] = tid;
+            tok[pos] = tid / k;
+        }
+    }
+    const int fetches = s_fetches;
+    if (s_fetch_on != 0 && fetches > 0) {   // STRATA_ADAPT_FETCH's admission (block-uniform branch)
+        for (int e = tid; e < NE; e += NT) s_mark[e] = 0;
+        __syncthreads();
+        if (tid < n && my_e >= 0 && my_e < NE) s_mark[my_e] = 1;
+        __syncthreads();
+        for (int e = tid; e < NE; e += NT)   // a victim's usage, or -1 when it cannot be one (usage is never negative)
+            s_vu[e] = (a.res[e] < 0 || s_mark[e] != 0 || (a.fetch_pin != nullptr && a.fetch_pin[e] != 0)) ? -1.0f : a.use[e];
+        if (tid == 0) {   // the fetched experts routed enough and not in flight, most-routed first (stable)
+            int nc = 0;
+            for (int f = 0; f < fetches; ++f) {
+                const int q = s_fq[f];
+                const int32_t e = s_ids[s_dq[q]];
+                if (s_use[q] >= a.fetch_min && (a.in_flight == nullptr || a.in_flight[e] == 0)) {
+                    int j = nc++;
+                    while (j > 0 && s_use[q] > s_use[s_fq[s_cq[j - 1]]]) {
+                        s_cq[j] = s_cq[j - 1];
+                        --j;
+                    }
+                    s_cq[j] = f;
+                }
+            }
+            s_nc = nc;
+            s_nelig = 0;
+        }
+        __syncthreads();
+        const int nc = s_nc;
+        if (nc > 0)   // the nc least-routed candidates, by (usage, expert): the pool's sorted insertion keeps the same set
+            for (int e = tid; e < NE; e += NT) {
+                const float ue = s_vu[e];
+                if (ue < 0.0f) continue;
+                int r = 0;
+                for (int e2 = 0; e2 < NE && r < nc; ++e2) {
+                    const float u2 = s_vu[e2];
+                    if (u2 >= 0.0f && (u2 < ue || (u2 == ue && e2 < e))) ++r;
+                }
+                if (r < nc) s_vic[r] = e;
+                atomicAdd(&s_nelig, 1);
+            }
+        __syncthreads();
+        if (tid == 0) {
+            const int nv = nc < s_nelig ? nc : s_nelig;
+            int nadm = 0;
+            for (int j = 0; j < nc && j < nv; ++j) {
+                const int f = s_cq[j];
+                const int q = s_fq[f];
+                const int32_t e = s_ids[s_dq[q]], v = s_vic[j];
+                if (s_use[q] < __fadd_rn(a.use[v], a.fetch_margin)) break;
+                const int32_t slot = a.res[v];
+                dst2[f] = dp_slot_addr(a, slot);
+                a.res[v] = -1;
+                a.res[e] = slot;
+                adm[3 * nadm] = e;
+                adm[3 * nadm + 1] = v;
+                adm[3 * nadm + 2] = slot;
+                ++nadm;
+            }
+            ext[2] = nadm;
+        }
+    }
+    __threadfence_system();   // this thread's mapped words before the ring word
+    __syncthreads();
+    if (tid == 0) {
+        ext[0] = (int32_t) ring;
+        __threadfence_system();
+    }
+}
+}  // namespace
+
+void device_pcie_plan(const strata::core::DevicePcieArgs& a, const int32_t* pcie_num_mapped, int32_t* plan, int32_t* ext,
+                      uint32_t ring, void* stream) {
+    if (a.n < 1 || a.n > kDpNT || a.n > a.capx || a.n_expert > strata::core::dpcie::kMaxExpert) {
+        std::fprintf(stderr, "device_pcie_plan: %d entries (at most %d) over %d experts (at most %d)\n", a.n, kDpNT,
+                     a.n_expert, strata::core::dpcie::kMaxExpert);
+        std::exit(1);
+    }
+    device_pcie_plan_kernel<<<1, kDpNT, 0, (cudaStream_t) stream>>>(a, (const volatile int32_t*) pcie_num_mapped, plan, ext,
+                                                                   ring);
+    check("device_pcie_plan");
+}
+
+void fetch_blobs_grid(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int blocks,
+                      void* stream, const unsigned long long* dst2) {
+    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+    fetch_blobs_kernel<<<blocks > 0 ? blocks : 48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst,
+                                                                                      (long long) (blob_bytes / 16), dst2);
+    check("fetch_blobs");
+}
+
 }  // namespace strata::kernels

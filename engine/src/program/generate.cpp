@@ -15611,6 +15611,51 @@ int main(int argc, char** argv) {
                              drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
             }
         }
+        // STRATA_VERIFY_DEVICE_PCIE=1 (opt-in): the GPU plans each layer itself by the pool's rule (VRAM hits, the PCIe share,
+        // STRATA_ADAPT_FETCH's admissions) and copies the share beside its VRAM experts; the pool then only computes its
+        // CPU rows (Verifier::set_device_pcie).  The serial windows of one GPU with the copy kernel, as the admission's.
+        if (strata::core::device_pcie_env_on(std::getenv("STRATA_VERIFY_DEVICE_PCIE"))) {
+            const char* why = all_experts_resident ? "every expert is in VRAM"
+                            : fetch_off != nullptr ? fetch_off
+                            : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
+                            : drive.d.plan == nullptr || drive.d.src == nullptr ? "no GPU plan"
+                            : ver.pcie_balance_on() || drive.d.pcie_model.on ? "STRATA_PCIE_BALANCE"
+                            : drive.d.fs != nullptr ? "Foresight swaps"
+                            : ver.device_hits_active() ? "STRATA_VERIFY_DEVICE_HITS"
+                            : nullptr;
+            std::string dp_err;
+            if (why == nullptr) {
+                strata::core::Verifier::DevicePcieSetup s;
+                const int64_t L = g.n_layers, NE = g.n_expert;
+                s.alias.assign((size_t) (L * NE), 0ull);
+                s.pcie_layer.assign((size_t) L, 0);
+                for (int64_t l = 0; l < L; ++l) {
+                    s.pcie_layer[(size_t) l] = drive.d.src->pcie_layer(l) ? 1 : 0;
+                    for (int64_t e = 0; e < NE; ++e)
+                        if (drive.d.src->pinned(l, e))
+                            s.alias[(size_t) (l * NE + e)] = (unsigned long long) (uintptr_t) drive.d.src->device_alias(l, e);
+                }
+                s.fetch_pin = drive.d.fetch_pin;
+                s.tail_rank = strata::core::tail_skip_rank();
+                const char* m1 = std::getenv("STRATA_PCIE_MIN1");
+                s.min1 = m1 != nullptr && std::atoi(m1) != 0 ? 1 : 0;
+                s.admit = drive.d.fetch_admit > 0 && drive.d.res_mut != nullptr && !drive.d.usage.empty() &&
+                          drive.d.plan->dst2 != nullptr ? 1 : 0;
+                s.fetch_min = drive.d.fetch_min;
+                s.fetch_margin = drive.d.fetch_margin;
+                if (ver.set_device_pcie(&drive.d, s, dp_err)) {
+                    std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_PCIE=1: the GPU plans each layer's VRAM hits, PCIe share%s "
+                                         "by the pool's rule and copies the share beside its VRAM experts (no plan waits); the pool "
+                                         "computes its CPU rows%s\n",
+                                 s.admit ? " and slot admissions" : "",
+                                 strata::core::device_pcie_env_on(std::getenv("STRATA_VERIFY_DEVICE_PCIE_CHECK"))
+                                     ? " (STRATA_VERIFY_DEVICE_PCIE_CHECK=1: each plan replayed on the host)" : "");
+                } else {
+                    why = dp_err.c_str();
+                }
+            }
+            if (why != nullptr) std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_PCIE=1 is not used in this run (%s)\n", why);
+        }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
