@@ -36,7 +36,7 @@ This fork keeps patches a home server (an RTX 3090 Windows PC) needed that upstr
 |---|---|---|
 | **Runtime refusal projection for Qwen4-35B-A3B** (`terminal/data/qwen4-refusal-projection/`) | Upstream ships a projection vector for Qwen3.8-Flash-Next only. This fork adds one fitted for Qwen4, plus the tool that fitted it | fork only |
 | **`terminal/tools/refusal_fit.py`** and the `STRATA_CVEC_CAPTURE` read-out in `engine/src/kernels/cuda/cvec.cu` | Fits a refusal direction from the engine's own residuals, then evaluates it (refusal rate, coherence, KL, on/off switch, prompt path). Upstream has no fitting tool, and `--dump-layers` can't run on Qwen4's native GGUF path | fork only. The capture switch is off unless the env var is set |
-| **UD-IQ2_M as a fourth Qwen4 GGUF build** (`strata_control/qwen4_family.py` and the tables that mirror it) | A Q2 option for small cards. It needed only the table entry; the engine already has the kernels | fork only |
+| **Every Unsloth GGUF quant of Qwen4 as a build**: UD-IQ1_S to UD-Q8_K_XL and Q8_0, 22 in all (`strata_control/qwen4_family.py` and the tables that mirror it) | The quants above UD-Q4_K_XL keep the PLE table as Q5_1 or Q8_0, so shard 2 is per quant. UD-IQ1_S to UD-IQ2_XS needed GPU kernels for IQ1_S gate/up and IQ2_XXS / IQ2_XS / IQ2_S downs. BF16 is not offered: the engine has no BF16 expert kernel | fork only |
 | **Sequential unbuffered expert-cache fill** (`engine/src/core/expert_source.cpp`) | Fills the RAM side of the expert cache in one sequential pass of unbuffered reads instead of a thread pool of mapped reads. On the 3090 box Flash-Next Q4 places 37 GiB in about 16 s | fork only |
 | **S26 balance groups without C++20 template lambdas** (`engine/src/kernels/cuda/iq_kernels.cu`) | Upstream's version does not compile with MSVC 14.38 + CUDA 12.6 nvcc | fork only |
 | **Inkling `EXPERT_PLACEMENT` log line** (`engine/src/inkling2/`) | Prints where an Inkling model's experts landed (GPU / RAM / SSD) | fork only |
@@ -102,6 +102,40 @@ Yes. The fork has been run on two machines:
   - The config's memory sizing, context length and MTP depth depend on the machine.
 - **Not tested:** AMD (HIP), Linux, macOS, and splitting one model across several GPUs. The fork doesn't touch those paths. Strata's multi-GPU support is within one PC; as far as I know it can't spread one model across two computers.
 - The fork stays on v0.2.26 until the next upstream release is merged in.
+
+### Every Qwen4 build on an RTX 3090
+
+![Miata decode and prompt speed of every Qwen4-35B-A3B build on an RTX 3090](docs/media/stranada-qwen4-builds-rtx3090.png)
+
+Method: the Miata prompt, median of 2 reps, on CommieRem (RTX 3090 24 GB + 125.6 GiB RAM), the Stranada q4_lite engine (branch `qwen4-all-quants`), MTP depth 2, no refusal projection unless noted. The chart is `tools/charts/qwen4_quants_chart.py`. Disk GB is shard 1 plus the PLE shard the build reads. The prompt is about 40 tokens, so prompt tok/s is coarse.
+
+| Build | Disk GB | Decode tok/s | Prompt tok/s | Experts in VRAM | Status |
+|---|---|---|---|---|---|
+| UD-IQ1_S | 21.3 | 225.6 | 1167 | 10240/10240 | works (needed the IQ1_S gate/up and IQ2 down kernels) |
+| UD-IQ1_M | 22.3 | 221.8 | 1400 | 10240/10240 | works (needed the IQ2 down kernels) |
+| UD-IQ2_XXS | 23.4 | 214.5 | 900 | 10240/10240 | works (needed the IQ2 down kernels) |
+| UD-IQ2_XS | 24.5 | 213.4 | 900 | 10240/10240 | works (needed the IQ2_S down kernel) |
+| UD-IQ2_S | 25.5 | 231.7 | 1167 | 10240/10240 | works |
+| UD-IQ2_M | 26.6 | 223.8 * | 1500 * | 10240/10240 | works |
+| UD-Q2_K_XL | 27.7 | 211.7 | 1167 | 10240/10240 | works |
+| UD-IQ3_XXS | 28.7 | 204.1 | 900 | 10240/10240 | works |
+| UD-IQ3_S | 29.8 | 214.8 | 1333 | 10240/10240 | works |
+| UD-Q3_K_XL | 30.9 | 204.8 | 800 | 10240/10240 | works |
+| UD-IQ4_XS | 32.0 | 215.8 | 1000 | 10240/10240 | works |
+| UD-IQ4_NL | 33.1 | 208.8 | 1167 | 10240/10240 | works |
+| UD-Q4_K_S | 34.2 | 194.1 | 1067 | 9645/10240 | works |
+| UD-Q4_K_M | 35.2 | 191.1 | 900 | 9187/10240 | works |
+| UD-Q4_K_XL | 36.2 | 192.2 | 1167 | 8715/10240 | works |
+| UD-Q5_K_S | 41.3 | 184.8 | 1000 | 8383/10240 | works |
+| UD-Q5_K_M | 42.4 | 188.7 | 833 | 7937/10240 | works |
+| UD-Q5_K_XL | 43.2 | 181.6 | 833 | 7663/10240 | works |
+| UD-Q6_K, UD-Q6_K_XL, Q8_0, UD-Q8_K_XL | 50.9–62.3 | – | – | – | in the table, not measured yet |
+| BF16 | 112.8 | – | – | – | unsupported: no BF16 expert kernel |
+| Compact, Balanced, Ultra (.strata) | 11.5–28.1 | – | – | – | not measured yet |
+| llama.cpp b12992 UD-IQ4_XS (reference) | 32.0 | 132.4 | 374 | – | – |
+| UD-IQ4_XS, refusal projection on (reference) | 32.0 | 211.8 | 1000 | – | – |
+
+\* UD-IQ2_M is the earlier run on the live engine; its rerun on this branch's engine is pending. Draft acceptance is 0.71–0.80 for every build measured here.
 
 ---
 

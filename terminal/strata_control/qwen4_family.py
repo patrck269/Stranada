@@ -348,7 +348,7 @@ GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF
 #: THE per-quant table (all at the SAME revision, pinned by Q4-GGUF 2026-12-04).  Shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download); shard 2 is the PLE table
 #: of the quant's "ple" type (GGUF_PLE_SHARDS; IQ4_NL when absent).  `trunk_view` is the size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes
 #: beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe
-#: against BF16 (None = not probed).  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured (the quants added on 2026-12-04 on CommieRem, RTX 3090 + 125.6 GiB).
+#: against BF16 (None = not probed).  trunk_view / pack were measured on CommieRem (RTX 3090 + 125.6 GiB, 2026-12-04) for every quant up to UD-Q5_K_XL; for UD-Q6_K and up they are ESTIMATES (shard 1 - 0.49 GB).
 #: The expert formats: UD-IQ1_S IQ1_S/IQ1_M/IQ2_XXS gate/up with IQ2_XXS/IQ2_XS down, UD-IQ1_M and UD-IQ2_XXS..UD-IQ2_XS IQ2_* downs (the GPU kernels for IQ1_S gate/up and IQ2_XXS / IQ2_XS / IQ2_S downs
 #: came with them); UD-IQ2_S..UD-Q4_K_XL IQ3/IQ4/Q4_K/Q5_K; UD-Q5_K_*..UD-Q6_K_XL Q5_K/Q6_K; Q8_0 and UD-Q8_K_XL Q8_0 (UD-Q8_K_XL's attention, shared experts and hyper-connection projections are BF16).
 def _gguf_quant(q, hint, size, sha, trunk_view, pack, vram_min_gib, extra_gb, ple=None, top1=None, kl=None) -> dict:
@@ -361,20 +361,20 @@ def _gguf_quant(q, hint, size, sha, trunk_view, pack, vram_min_gib, extra_gb, pl
 
 
 GGUF_QUANTS = {
-    "UD-Q4_K_XL": _gguf_quant("UD-Q4_K_XL", "the default Unsloth pick", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8", 24_125_226_112, 782_000_000, 22.0, 27.0, top1=0.9769, kl=0.0153),
+    "UD-Q4_K_XL": _gguf_quant("UD-Q4_K_XL", "the default Unsloth pick", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8", 24_125_226_112, 819_997_294, 22.0, 27.0, top1=0.9769, kl=0.0153),
     "UD-Q8_K_XL": _gguf_quant("UD-Q8_K_XL", "8-bit, the largest; most of it in RAM on a 24 GB card", 40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7", 40_043_169_952, 820_000_000, 38.0, 43.0, "Q8_0"),
     "Q8_0": _gguf_quant("Q8_0", "8-bit; most of it in RAM on a 24 GB card", 38_232_743_776, "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8", 37_745_743_776, 820_000_000, 36.0, 40.5, "Q8_0"),
     "UD-Q6_K_XL": _gguf_quant("UD-Q6_K_XL", "6-bit; part of it in RAM on a 24 GB card", 30_450_999_392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d", 29_963_999_392, 820_000_000, 29.0, 33.0, "Q8_0"),
     "UD-Q6_K": _gguf_quant("UD-Q6_K", "6-bit; part of it in RAM on a 24 GB card", 29_186_981_984, "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4", 28_699_981_984, 820_000_000, 28.0, 31.5, "Q8_0"),
-    "UD-Q5_K_XL": _gguf_quant("UD-Q5_K_XL", "5-bit; part of it in RAM on a 24 GB card", 27_838_636_640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a", 27_351_636_640, 820_000_000, 26.0, 30.5, "Q5_1"),
-    "UD-Q5_K_M": _gguf_quant("UD-Q5_K_M", "5-bit; part of it in RAM on a 24 GB card", 27_017_822_816, "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e", 26_530_822_816, 820_000_000, 26.0, 29.5, "Q5_1"),
-    "UD-Q5_K_S": _gguf_quant("UD-Q5_K_S", "5-bit; part of it in RAM on a 24 GB card", 25_898_205_792, "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f", 25_411_205_792, 820_000_000, 25.0, 28.5, "Q5_1"),
-    "UD-Q4_K_M": _gguf_quant("UD-Q4_K_M", "4-bit K-quant", 23_664_328_800, "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76", 23_177_328_800, 820_000_000, 22.0, 26.0),
-    "UD-Q4_K_S": _gguf_quant("UD-Q4_K_S", "4-bit K-quant", 22_655_508_576, "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df", 22_168_508_576, 820_000_000, 22.0, 25.0),
-    "UD-IQ4_NL": _gguf_quant("UD-IQ4_NL", "4-bit", 21_581_766_752, "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b", 21_094_766_752, 820_000_000, 21.0, 24.0),
-    "UD-IQ4_XS": _gguf_quant("UD-IQ4_XS", "faster, fits fully on a 24 GB card", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c", 20_000_000_000, 800_000_000, 20.0, 23.0, top1=0.9705, kl=0.0207),
-    "UD-Q3_K_XL": _gguf_quant("UD-Q3_K_XL", "3-bit", 19_360_743_520, "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967", 18_873_743_520, 820_000_000, 18.0, 22.0),
-    "UD-IQ3_S": _gguf_quant("UD-IQ3_S", "3-bit", 18_288_935_008, "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74", 17_801_935_008, 820_000_000, 17.0, 20.5),
+    "UD-Q5_K_XL": _gguf_quant("UD-Q5_K_XL", "5-bit; part of it in RAM on a 24 GB card", 27_838_636_640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a", 27_130_969_216, 819_997_308, 26.0, 30.5, "Q5_1"),
+    "UD-Q5_K_M": _gguf_quant("UD-Q5_K_M", "5-bit; part of it in RAM on a 24 GB card", 27_017_822_816, "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e", 26_310_155_392, 819_996_921, 26.0, 29.5, "Q5_1"),
+    "UD-Q5_K_S": _gguf_quant("UD-Q5_K_S", "5-bit; part of it in RAM on a 24 GB card", 25_898_205_792, "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f", 25_190_538_368, 819_996_910, 25.0, 28.5, "Q5_1"),
+    "UD-Q4_K_M": _gguf_quant("UD-Q4_K_M", "4-bit K-quant", 23_664_328_800, "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76", 23_070_448_768, 819_996_903, 22.0, 26.0),
+    "UD-Q4_K_S": _gguf_quant("UD-Q4_K_S", "4-bit K-quant", 22_655_508_576, "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df", 22_061_628_544, 819_996_903, 22.0, 25.0),
+    "UD-IQ4_NL": _gguf_quant("UD-IQ4_NL", "4-bit", 21_581_766_752, "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b", 20_987_886_720, 819_996_899, 21.0, 24.0),
+    "UD-IQ4_XS": _gguf_quant("UD-IQ4_XS", "faster, fits fully on a 24 GB card", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c", 19_922_402_432, 819_996_438, 20.0, 23.0, top1=0.9705, kl=0.0207),
+    "UD-Q3_K_XL": _gguf_quant("UD-Q3_K_XL", "3-bit", 19_360_743_520, "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967", 18_873_957_504, 819_997_217, 18.0, 22.0),
+    "UD-IQ3_S": _gguf_quant("UD-IQ3_S", "3-bit", 18_288_935_008, "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74", 17_802_148_992, 819_995_929, 17.0, 20.5),
     "UD-IQ3_XXS": _gguf_quant("UD-IQ3_XXS", "for 12 to 16 GB cards", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb", 16_728_177_792, 819_744_211, 16.0, 19.5, top1=0.9644, kl=0.0337),
     "UD-Q2_K_XL": _gguf_quant("UD-Q2_K_XL", "2-bit K-quant", 16_161_538_144, "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a", 15_674_752_128, 819_997_171, 15.0, 18.5),
     "UD-IQ2_M": _gguf_quant("UD-IQ2_M", "2-bit, for cards under 16 GB", 15_092_736_096, "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38", 14_605_950_080, 819_995_961, 14.0, 17.5),
