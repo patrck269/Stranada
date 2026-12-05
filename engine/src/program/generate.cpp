@@ -14578,6 +14578,7 @@ int main(int argc, char** argv) {
             }
         }
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
+        std::atomic<uint64_t> spill_written_n{0}, spill_written_bytes{0};   // every SSD write so far, on either thread (FLUSH's counts)
         // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
@@ -14621,10 +14622,13 @@ int main(int argc, char** argv) {
                 const bool ok = spill_id && spill.put(img, *spill_id, e, &serial);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (ok) {
-                    if (const auto en = spill.find(serial)) {
+                    const auto en = spill.find(serial);
+                    if (en) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
                         spill_cost.saw_write(en->bytes, ms);
                     }
+                    spill_written_n.fetch_add(1);
+                    spill_written_bytes.fetch_add(en ? en->bytes : (uint64_t) img.bytes());
                     std::fprintf(stderr, "strata serve: conversation cache: spilled %zu tokens to the SSD tier (%s) in %.1f ms; "
                                          "on SSD %zu, %llu MiB\n", img.live.ids.size(), why, ms, spill.size(),
                                  (unsigned long long) (spill.bytes() >> 20));
@@ -16939,7 +16943,9 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold);
+        // "flush": it knows FLUSH (the conversations to the persistent SSD tier before a stop)
+        std::printf("READY %lld stop hold holdb flush\n", (long long) o.max_context);
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -19016,6 +19022,75 @@ int main(int argc, char** argv) {
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
                 else vram_command(line, verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            // FLUSH, before a graceful stop (--conversation-spill-persist): every conversation worth keeping goes to the persistent
+            // SSD tier, so the next start resumes it from there instead of reading its prompt again.  The main session's conversation
+            // and each idle batch slot's are parked first (the ordinary park: ParkSource, its dedup and RAM gate), then every parked
+            // one is written: the cost rule as for an eviction (SpillCost: a short one is cheaper to read again), and none that an
+            // SSD entry already holds (the same tokens or a continuation).  Synchronous, the background writer's evictions included.
+            // A decoding slot is left alone.  Not on the decode path; the engine serves on afterwards.  Without a persistent tier a
+            // no-op.  Answer: FLUSHED <written> <bytes> <ms> <already_on_ssd> <not_worth> <failed> <persistent 0|1>.
+            if (line == "FLUSH") {
+                const auto t0 = Clock::now();
+                if (!spill.enabled() || !spill.persistent()) {
+                    std::fprintf(stderr, "strata serve: conversation cache: flush: nothing to do (%s)\n",
+                                 spill.enabled() ? "this process's SSD tier is not kept across restarts: --conversation-spill-persist, "
+                                                   "or another engine of the model holds the stable folder"
+                                                 : "no SSD tier");
+                    std::printf("FLUSHED 0 0 0.0 0 0 0 0\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (spill_writer) { spill_writer->wait_idle(); spill_reclaim(); }   // (earlier evictions are not this flush's)
+                const uint64_t n0 = spill_written_n.load(), b0 = spill_written_bytes.load();
+                size_t on_ssd = 0, cheap = 0, failed = 0;
+                if (live_ok && !live.empty()) {
+#ifdef STRATA_WITH_LOOP
+                    const bool kept = spill.covers(live, live_imgs, cvec_cached, loop_key_cached);
+#else
+                    const bool kept = spill.covers(live, live_imgs, cvec_cached);
+#endif
+                    if (kept) {
+                        ++on_ssd;
+                    } else if (!park_current(0)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: flush: the live conversation (%zu tokens) was not "
+                                             "parked (%s)\n", live.size(), err.empty() ? "the snapshot failed" : err.c_str());
+                        err.clear();
+                        (void) checkpoint_failure_is_survivable();
+                    }
+                }
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    const BSlot& sl = bs[b];
+                    if (sl.active || !sl.cached || sl.img || sl.ids.empty()) continue;
+                    if (spill.covers(sl.ids, {}, sl.cvec)) { ++on_ssd; continue; }
+                    park_slot((int) b);   // (skips one the main session or a parked conversation holds already)
+                }
+                if (spill_writer) { spill_writer->wait_idle(); spill_reclaim(); }   // what these parks evicted is on the SSD now
+                // the longest first: a shorter copy of the same conversation is then held by its entry already
+                std::vector<const strata::core::SavedConversation*> parked;
+                conversations.for_each_parked([&](const strata::core::SavedConversation& s) { parked.push_back(&s); });
+                std::stable_sort(parked.begin(), parked.end(), [](const auto* a, const auto* b) {
+                    return a->live.ids.size() > b->live.ids.size();
+                });
+                for (const strata::core::SavedConversation* s : parked) {
+#ifdef STRATA_WITH_LOOP
+                    if (spill.covers(s->live.ids, s->live.imgs, s->cvec, s->loop_key)) { ++on_ssd; continue; }
+#else
+                    if (spill.covers(s->live.ids, s->live.imgs, s->cvec)) { ++on_ssd; continue; }
+#endif
+                    if (!spill_ready(*s, "flushed before a stop")) { ++cheap; continue; }
+                    if (spill_write(*s, "flushed before a stop") == 0) ++failed;
+                }
+                const uint64_t written = spill_written_n.load() - n0, bytes = spill_written_bytes.load() - b0;
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                std::fprintf(stderr, "strata serve: conversation cache: flush: %llu conversation%s written to the SSD tier (%llu MiB) "
+                                     "in %.1f ms; %zu already there, %zu not worth a file, %zu failed; on SSD %zu, %llu MiB\n",
+                             (unsigned long long) written, written == 1 ? "" : "s", (unsigned long long) (bytes >> 20), ms,
+                             on_ssd, cheap, failed, spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                std::printf("FLUSHED %llu %llu %.1f %zu %zu %zu 1\n", (unsigned long long) written, (unsigned long long) bytes,
+                            ms, on_ssd, cheap, failed);
                 std::fflush(stdout);
                 continue;
             }

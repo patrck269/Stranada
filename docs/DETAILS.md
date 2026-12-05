@@ -428,6 +428,17 @@ curl -X POST -H "Content-Type: application/json" localhost:8080/unload
 Monitor shows the state. Unloading ends the engine process and the image encoder, so their VRAM and RAM return at once. The
 model files stay in the OS file cache, so loading again takes seconds while that RAM is not needed elsewhere.
 
+**Conversations kept across a stop** (with `--conversation-spill-persist`). Before the engine ends gracefully (`POST /unload`, the
+idle unload, Ctrl+C, SIGTERM, Ctrl+Break, the console's close) the server asks it to write the conversations it holds to the
+persistent SSD tier: the live one, each idle `--batch` slot's and every parked one, except those too short to be worth a file and
+those the SSD already holds (the same tokens or a continuation). The next start resumes them from the SSD. Nothing is written
+during requests, and without a persistent tier nothing happens. `POST /strata/flush` does the same while the server keeps
+running; `POST /strata/shutdown` lets running requests finish (up to 120 s), flushes and then stops the server. Both take only
+JSON from this PC. A supervisor that ends the server without a signal it can handle (llama-swap on Windows: `taskkill /f`) can
+run `terminal/serve/stop_flush.py --port <port> --pid <pid>` instead: it calls `/strata/shutdown`, waits for the server to end,
+and ends it the hard way only if it does not. For llama-swap: `cmdStop` with `--port ${PORT} --pid ${PID}`, and an
+`unloadTimeout` above 200 s. A crash, a hard kill or a power loss still loses what was only in RAM.
+
 **Lazy start.** `terminal/serve/server.py --engine strata --config strata-<model>.json --lazy` (or `"lazy_load": true`) starts the HTTP
 API without the engine or the vision encoder. The first generation request or `POST /load` loads them, including
 `before_load` and `min_free_vram_mib`. `POST /v1/load` and `/v1/unload` are JSON control aliases (they need the API key,
