@@ -2832,11 +2832,12 @@ __global__ void __launch_bounds__(kDpNT) device_pcie_plan_kernel(strata::core::D
             ext[2] = nadm;
         }
     }
-    __threadfence_system();   // this thread's mapped words before the ring word
+    // the ring word last: one system fence on thread 0 after the barrier (fences are cumulative: what the block wrote
+    // before the barrier is ordered before the ring).  The pool reads these words only after the doorbell, a later kernel.
     __syncthreads();
     if (tid == 0) {
-        ext[0] = (int32_t) ring;
         __threadfence_system();
+        ext[0] = (int32_t) ring;
     }
 }
 }  // namespace

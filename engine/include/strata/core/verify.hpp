@@ -687,7 +687,8 @@ private:
     uint8_t* dpcie_inflight_ = nullptr;             ///< device mirror of ExpertDispatch::in_flight (null: none)
     uint8_t* dpcie_inflight_h_ = nullptr;
     uint8_t* dpcie_pin_ = nullptr;                  ///< device copy of ExpertDispatch::fetch_pin (null: none)
-    int32_t* h_dpcie_live_ = nullptr; int32_t* m_dpcie_live_ = nullptr;   ///< mapped: [0] the share of 256
+    int32_t* h_dpcie_live_ = nullptr; int32_t* m_dpcie_live_ = nullptr;   ///< mapped: [0] the share of 256, as run() last set it
+    int32_t* dpcie_live_d_ = nullptr;               ///< ... copied into device memory before each window (the kernel's read)
     int32_t* h_dpcie_ext_ = nullptr; int32_t* m_dpcie_ext_ = nullptr;     ///< mapped: the pool's view, one block per group
     int64_t dpcie_ext_words_ = 0;
     cudaStream_t dpcie_cs_ = nullptr;               ///< the share's copy beside the layer's VRAM work

@@ -872,7 +872,7 @@ Verifier::~Verifier() {
     if (dpcie_cs_) { cudaStreamSynchronize(dpcie_cs_); cudaStreamDestroy(dpcie_cs_); }
     for (cudaEvent_t e : {dpcie_fork_[0], dpcie_fork_[1], dpcie_join_[0], dpcie_join_[1]})
         if (e) cudaEventDestroy(e);
-    for (void* p : {(void*) dpcie_alias_, (void*) dpcie_use_, (void*) dpcie_inflight_, (void*) dpcie_pin_})
+    for (void* p : {(void*) dpcie_alias_, (void*) dpcie_use_, (void*) dpcie_inflight_, (void*) dpcie_pin_, (void*) dpcie_live_d_})
         if (p) cudaFree(p);
     for (void* p : {(void*) dpcie_use_h_, (void*) dpcie_inflight_h_, (void*) h_dpcie_live_, (void*) h_dpcie_ext_})
         if (p) cudaFreeHost(p);
@@ -3153,7 +3153,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 const uint32_t dring = (uint32_t) ((l - lb_) * G + grp + 1);
 #endif
-                device_pcie_plan(a, m_dpcie_live_, dpl, m_dpcie_ext_ + (size_t) grp * (size_t) dpcie_ext_words_, dring, cs);
+                device_pcie_plan(a, dpcie_live_d_, dpl, m_dpcie_ext_ + (size_t) grp * (size_t) dpcie_ext_words_, dring, cs);
             } else if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -3188,9 +3188,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
             if (dev_pcie) {
-                // STRATA_VERIFY_DEVICE_PCIE: the share's copy from here, after the doorbell: the copy kernel's reads of host
-                // memory fill the link, and the doorbell's atomic on the mapped ring would queue behind them (measured on an
-                // RTX PRO 1000: +0.23 ms a layer with the copy launched before it)
+                // STRATA_VERIFY_DEVICE_PCIE: the share's copy from here, after the doorbell (the copy kernel's reads of host
+                // memory fill the link; the doorbell's write to the mapped ring goes first)
                 int32_t* dpl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
                 const int64_t dcapx = (int64_t) max_t_ * K;
                 const int64_t dptr_off = ((4 + (dcapx + 1) + 2 * dcapx) + 1) & ~1ll;
@@ -5245,6 +5244,7 @@ bool Verifier::set_device_pcie(const ExpertDispatch* d, const DevicePcieSetup& s
     dpcie_ext_words_ = dpcie::ext_words(capx);
     if (ok)
         ok = mapped(64, (void**) &h_dpcie_live_, (void**) &m_dpcie_live_) &&
+             cudaMalloc((void**) &dpcie_live_d_, 64) == cudaSuccess &&
              mapped((size_t) (2 * dpcie_ext_words_) * 4, (void**) &h_dpcie_ext_, (void**) &m_dpcie_ext_);
     int prio_lo = 0, prio_hi = 0;
     if (ok)
@@ -5281,10 +5281,10 @@ bool Verifier::set_device_pcie(const ExpertDispatch* d, const DevicePcieSetup& s
 // (the device then adds this window's counts itself, as the pool does, so both see the same numbers at every layer).
 bool Verifier::dpcie_upload(std::string& err) {
     const ExpertDispatch& d = *dpcie_d_;
-    *(volatile int32_t*) h_dpcie_live_ = d.pcie_num;
+    *(volatile int32_t*) h_dpcie_live_ = d.pcie_num;   // into device memory with the tables: the kernel reads no host word
     const size_t LE = (size_t) (g_->n_layers * g_->n_expert);
-    cudaError_t e = cudaSuccess;
-    if (dpcie_use_ != nullptr && d.usage.size() == LE) {
+    cudaError_t e = cudaMemcpyAsync(dpcie_live_d_, h_dpcie_live_, 4, cudaMemcpyHostToDevice, cs_);
+    if (e == cudaSuccess && dpcie_use_ != nullptr && d.usage.size() == LE) {
         std::memcpy(dpcie_use_h_, d.usage.data(), LE * 4);
         e = cudaMemcpyAsync(dpcie_use_, dpcie_use_h_, LE * 4, cudaMemcpyHostToDevice, cs_);
     }
