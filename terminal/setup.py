@@ -11306,6 +11306,8 @@ def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
 
 def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
     n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + (qwen4_gguf_bytes("mmproj", build) if vision else 0) + (qwen4_gguf_bytes("mtp", build) if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
+    if qwen4_family.is_nvfp4_build(build):                 # RadixArk's checkpoint (the experts come from it)
+        n += qwen4_family.NVFP4_DOWNLOAD_BYTES
     return n / 1e9
 
 
@@ -11390,16 +11392,46 @@ def qwen4_gguf_tool(rel: str, what: str, build: str | None = None) -> Path:
     return p
 
 
-def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None) -> Path:
+def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None, nvfp4: Path | None = None) -> Path:
     """Step 6 of a GGUF build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
-    as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
+    as the GGUF stores them, and the tokenizer; for NVFP4 tools/nvfp4_local_pack.py pack: the experts from RadixArk's checkpoint `nvfp4` into experts.bin, the rest from the trunk view).  Each is skipped
+    when it is already there.  Returns the trunk file."""
     trunk = folder / qwen4_family.gguf_trunk_view(build)
     if not (trunk.is_file() and trunk.stat().st_size > 0 and trunk.stat().st_mtime >= shard1.stat().st_mtime):
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
         run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk)])
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
-        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
+        if nvfp4 is not None:
+            say("  Writing the NVFP4 experts from RadixArk's checkpoint into the pack (about 18 GB, one time) ...")
+            run([sys.executable, str(qwen4_gguf_tool(qwen4_family.NVFP4_PACK_TOOL, "packs RadixArk's NVFP4 experts", build)), "pack", "--model", str(nvfp4), "--dense-gguf", str(trunk),
+                 "--out", str(pack), "--compat-bf16"])
+        else:
+            run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
     return trunk
+
+
+def qwen4_nvfp4_fetch(a, folder: Path, own: bool) -> Path:
+    """RadixArk's NVFP4 checkpoint (the NVFP4 build's experts) in <folder>/radixark-nvfp4: the index and the 11 safetensors shards at the pinned revision, each size and SHA-256 checked."""
+    ck = folder / qwen4_family.NVFP4_DIR
+    ck.mkdir(parents=True, exist_ok=True)
+    for name, (size, sha) in qwen4_family.NVFP4_FILES.items():
+        dst = ck / name
+        if qwen4_gguf_have(a, dst, size):
+            ok(f"{name} already downloaded")
+        else:
+            if own:
+                fail(f"{dst} is missing", f"put RadixArk's checkpoint files in {ck}, or drop --gguf-dir to download them")
+            urls = qwen4_family.nvfp4_urls(name)
+            for i, url in enumerate(urls):
+                try:
+                    download(url, dst, name)
+                    break
+                except SystemExit:
+                    if i + 1 == len(urls):
+                        raise
+                    warn(f"{name}: that source did not work; trying the next one")
+        verify_sha256(dst, size, sha, own=own)
+    return ck
 
 
 def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
@@ -11466,6 +11498,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if mtp_mode != "off" and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
         left += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9      # the draft layer is built at install: the fetched tensors (temporary) and the runtime
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
+    if qwen4_family.is_nvfp4_build(model):                                # RadixArk's checkpoint (what is not there yet) and the 18 GB experts.bin the pack step writes
+        ck = folder / qwen4_family.NVFP4_DIR
+        left += sum(size - ((ck / n).stat().st_size if (ck / n).is_file() else 0) for n, (size, _) in qwen4_family.NVFP4_FILES.items()) / 1e9
+        if not (data_folder_for(a)[0] / "packs" / tag.lower() / "experts.bin").is_file():
+            left += qwen4_family.NVFP4_EXPERTS_BYTES / 1e9
+        extra_gb -= qwen4_family.NVFP4_EXPERTS_BYTES / 1e9
     if not (folder / qwen4_family.gguf_trunk_view(model)).is_file():
         left += extra_gb                                             # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
         say(f"  The install also writes about {extra_gb:.0f} GB of prepared files beside the download.")
@@ -11494,12 +11532,13 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
         except SystemExit:
             warn("the picture reader could not be fetched: pictures are off (run this again when it can, or put the file in " + str(folder) + ")")
-    ok(f"model files: {shard1.name}, {shard2.name}")
+    nvfp4 = qwen4_nvfp4_fetch(a, folder, own) if qwen4_family.is_nvfp4_build(model) else None
+    ok(f"model files: {shard1.name}, {shard2.name}" + (f", RadixArk's NVFP4 checkpoint ({nvfp4})" if nvfp4 is not None else ""))
 
     step(6, "preparing the model for Strata")
     data, _ = data_folder_for(a)
     pack = data / "packs" / tag.lower()
-    trunk = qwen4_gguf_prepare(folder, shard1, pack, model)
+    trunk = qwen4_gguf_prepare(folder, shard1, pack, model, nvfp4)
     ok(f"model prepared: {trunk}")
     tokdir = pack / "tokenizer"
     if not (tokdir / "vocab.json").is_file():
@@ -11882,6 +11921,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     model = a.model
     if model and model not in qwen4_family.ALL_BUILDS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
+    if model and not qwen4_family.build_offered(model):
+        fail(f"{model} is for NVIDIA Blackwell cards (RTX 50, RTX PRO Blackwell) only, and this computer's card is not one", "choose UD-IQ4_XS: the same model files with IQ4_XS experts")
+    offered = qwen4_family.BUILDS + tuple(g for g in qwen4_family.GGUF_BUILDS if qwen4_family.build_offered(g))
     if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes
         if a.yes or getattr(a, "gguf_dir", None):
             model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or qwen4_family.build_of_gguf_file(a.gguf_dir) or rec["build"])
@@ -11891,9 +11933,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             for i, r in enumerate(qwen4_fit.rows(vram_gib, ram_gib, unified=unified, backend=backend), 1):
                 say(f"  {i}) {r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                     + ("   (recommended)" if r["recommended"] else ""))
-            for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(qwen4_family.BUILDS) + 1):          # Unsloth's quants are offered, never recommended
+            for i, g in enumerate(offered[len(qwen4_family.BUILDS):], len(qwen4_family.BUILDS) + 1):          # Unsloth's quants (and NVFP4 on a Blackwell card) are offered, never recommended
                 say(f"  {i}) {g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb(build=g):.0f} GB")
-            model = qwen4_family.ALL_BUILDS[int(ask("Which build?", [str(i) for i in range(1, len(qwen4_family.ALL_BUILDS) + 1)], str(qwen4_family.BUILDS.index(rec["build"]) + 1), a.yes)) - 1]
+            model = offered[int(ask("Which build?", [str(i) for i in range(1, len(offered) + 1)], str(qwen4_family.BUILDS.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}")
     loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
     kv, kv_note = qwen4_family.kv_word(getattr(a, "kv", None), model, backend)        # the K/V format: the GGUF build int8 by default, the .strata builds fp16 only (qwen4_family.KV_CHOICES)

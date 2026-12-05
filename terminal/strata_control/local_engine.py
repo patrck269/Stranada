@@ -106,12 +106,13 @@ def archs_of(build: dict, backend: str) -> list[str]:
     return out
 
 
-def _files(folder: Path, exe: Path) -> list[Path]:
+def _files(folder: Path, exe: Path, programs: tuple[str, ...] = ()) -> list[Path]:
     picked = [exe]
+    extra = {p + (".exe" if os.name == "nt" else "") for p in programs}
     for path in sorted(folder.iterdir()):
         if path == exe or not path.is_file():
             continue
-        if _LIB.search(path.name) or path.name in _HELPERS or path.name == "BUILD.json":
+        if _LIB.search(path.name) or path.name in _HELPERS or path.name == "BUILD.json" or path.name in extra:
             picked.append(path)
     return picked
 
@@ -124,10 +125,14 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def add_build(root: Path, folder: Path, *, backend: str | None = None, detected: str | None = None) -> dict:
+def add_build(root: Path, folder: Path, *, backend: str | None = None, detected: str | None = None, shape: str | None = None) -> dict:
     """Copy the build in `folder` into the components folder `root` as a local, unsigned package; returns {"folder", "version", "backend", "archs",
     "files", "bytes"}. Nothing is switched here (the caller chooses it with the same switch as `strata components use`). AddBuildError: refused,
-    nothing written."""
+    nothing written.  `shape` (q4_lite): the build is the engine of that model shape (-DSTRATA_GEOMETRY=<shape>), added under the shape's own
+    folder (shape_engine.root) with its component id, beside the shape's released engines; its other programs (strata-q4-lite) come along when built."""
+    from strata_control import shape_engine
+    if shape is not None and not shape_engine.valid(shape):
+        raise AddBuildError(f"{shape!r} is not a model shape name", 2)
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise AddBuildError(f"{folder} is not a folder", 2)
@@ -151,7 +156,8 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
     if not archs and family != "cpu":
         raise AddBuildError("the build does not say which cards it has code for (no archs in BUILD.json), and this PC's cards could not be read", 2)
     name = f"{version}-{target}-{family}{LOCAL_SUFFIX}"
-    engines = ec.engine_dir(Path(root))
+    cid = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID
+    engines = ec.engine_dir(shape_engine.root(shape, Path(root)) if shape else Path(root))
     final = engines / name
     if final.exists():
         raise AddBuildError(f"a local engine {version} is already added ({final}); remove it first with `strata components remove {name}`", 2)
@@ -159,20 +165,22 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
     staging = Path(tempfile.mkdtemp(prefix=".add-", dir=engines))
     try:
         entries = []
-        for src in _files(folder, exe):
+        for src in _files(folder, exe, shape_engine.extra_programs(shape)):
             dst = staging / src.name
             shutil.copy2(src, dst)
             entries.append({"path": src.name, "sha256": _sha256(dst), "bytes": dst.stat().st_size})
-        manifest = {"schema_version": 2, "id": ec.COMPONENT_ID, "name": ec.COMPONENT_ID, "version": version, "platform": target,
+        manifest = {"schema_version": 2, "id": cid, "name": cid, "version": version, "platform": target,
                     "backend": family, "archs": archs, "min_driver": {}, "build_id": "local:" + str(build.get("source") or "unknown"),
                     "min_runtime": None, "entrypoint": exe.name, "files": entries, "signature": None, "local": True,
                     "notes": "built on this computer (strata components add-build); not signed by Strata"}
+        if shape:
+            manifest["shape"] = shape
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
-        component = ec.read_manifest(staging)
+        component = ec.read_manifest(staging, cid)
         ec.verify(component, full=True)
         os.replace(staging, final)
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     return {"folder": name, "version": version, "backend": family, "archs": manifest["archs"], "files": len(entries),
-            "bytes": sum(e["bytes"] for e in entries), "path": str(final)}
+            "bytes": sum(e["bytes"] for e in entries), "path": str(final), **({"shape": shape} if shape else {})}

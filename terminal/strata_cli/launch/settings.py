@@ -516,7 +516,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out
-    if s.model in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"):      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
+    if s.model in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M", "NVFP4"):      # the GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
         return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
     be = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
     try:
@@ -602,6 +602,8 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
             elif row.get("level") in ("experimental", "unverified"):
                 out.append(Notice("warn", f"{row['words']}.", "It starts without any switch; the memory plan says how much of the model sits on the card."))
+    if qwen4_family.is_nvfp4_build(build) and not qwen4_family.build_offered(build):       # NVFP4: Blackwell only (drafting.detect_hardware's first card sm_120 / sm_121)
+        out.append(Notice("warn", f"{title} is for NVIDIA Blackwell cards (RTX 50, RTX PRO Blackwell) only; this computer's card is not one.", "Choose UD-IQ4_XS instead: the same model files, IQ4_XS experts."))
     out.append(Notice("warn", f"{title} is community-supported: the engine reads Unsloth's file as it is, and setup prepares it for the engine first, which takes a few minutes.", ""))
     if short:
         out.append(Notice("warn", f"{title} needs about {total:.0f} GiB of memory in all (video memory and RAM together, an estimate); this computer has less, so it may not load or may be very slow.",

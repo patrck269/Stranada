@@ -56,7 +56,7 @@ def qwen4_switch(released: bool):
 class Table(unittest.TestCase):
     def test_the_family_matches_the_data(self):
         fam = setup.QWEN4_FAMILIES["qwen4-35b-a3b"]
-        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
+        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M", "NVFP4"])
         self.assertEqual((fam["arch"], fam["tag"], fam["name"], fam["title"]), (qwen4_family.ARCH, "qwen4-35b-a3b-", "qwen4-35b-a3b", "Qwen Qwen4-35B-A3B"))
         self.assertTrue(fam["qwen4"])
         for name, (size, sha) in qwen4_family.FILES.items():
@@ -470,6 +470,8 @@ class GgufBuild(unittest.TestCase):
             (fake_root / "tools").mkdir(parents=True)
             if "split" in tools:
                 (fake_root / qwen4_family.GGUF_SPLIT_TOOL).write_text("# fake", encoding="utf-8")
+            if "nvfp4" in tools:
+                (fake_root / qwen4_family.NVFP4_PACK_TOOL).write_text("# fake", encoding="utf-8")
             for step in ("mtp", "mtp_fetch", "mtp_pack", "mtp_rt"):                        # the BF16-route chain: fetch -> pack -> rt (a tool name leaves its step out)
                 if step in tools or ("mtp" in tools and step != "mtp"):
                     if step != "mtp" and step not in tools and ("no_" + step) in tools:
@@ -500,7 +502,7 @@ class GgufBuild(unittest.TestCase):
                     raise SystemExit(1)
                 if tool == "qwen4_split_gguf.py":
                     out.write_bytes(b"trunk")
-                elif tool == "iq_pack.py":
+                elif tool in ("iq_pack.py", "nvfp4_local_pack.py"):
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
                     (out / "native_experts.txt").write_text("x", encoding="utf-8")
@@ -528,10 +530,40 @@ class GgufBuild(unittest.TestCase):
             return rc, written, says, ran, downloaded, root
 
     def test_the_family_lists_six_builds_and_the_rule_never_recommends_an_unsloth_quant(self):
-        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
+        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M", "NVFP4"])
         for vram, ram in ((8.0, 16), (16.0, 32), (24.0, 64), (32.0, 128), (96.0, 256)):
             self.assertNotIn(qwen4_fit.recommend(vram, ram)["build"], qwen4_family.GGUF_BUILDS)
         self.assertEqual(qwen4_family.model_key("UD-Q4_K_XL"), "qwen4-35b-a3b-ud-q4_k_xl")
+
+    def nvfp4_install(self, archs):
+        """The NVFP4 build's install on a card of `archs`, with a two-file stand-in for RadixArk's checkpoint (the BLOB fixture, its own size and hash)."""
+        files = {"model.safetensors.index.json": (len(BLOB), hashlib.sha256(BLOB).hexdigest()), "model-00001-of-00001.safetensors": (len(BLOB), hashlib.sha256(BLOB).hexdigest())}
+        from strata_control import drafting
+        with mock.patch.object(qwen4_family, "NVFP4_FILES", files), mock.patch.object(drafting, "detect_hardware", return_value=("cuda", archs)):
+            return self.run_install(model="NVFP4", tools=("split", "mtp", "nvfp4"))
+
+    def test_nvfp4_packs_radixarks_experts_onto_the_iq4_xs_trunk_on_a_blackwell_card(self):
+        rc, w, says, ran, downloaded, root = self.nvfp4_install(["sm_120"])
+        self.assertEqual(rc, 0, says)
+        folder = root / "models" / "qwen4-35b-a3b"
+        ck = folder / qwen4_family.NVFP4_DIR
+        self.assertTrue(any(u.endswith(f"/{qwen4_family.NVFP4_REPO}/resolve/{qwen4_family.NVFP4_REVISION}/model-00001-of-00001.safetensors") for u in downloaded), downloaded)
+        self.assertTrue(any(u.endswith("/UD-IQ4_XS/" + qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"][0]) for u in downloaded), "the IQ4_XS shard 1 is the trunk")
+        pack_cmds = [c for c in ran if any(x.endswith("nvfp4_local_pack.py") for x in c)]
+        self.assertEqual(len(pack_cmds), 1, ran)
+        c = pack_cmds[0]
+        self.assertEqual(c[c.index("pack") + 1:], ["--model", str(ck), "--dense-gguf", str(folder / qwen4_family.gguf_trunk_view("UD-IQ4_XS")),
+                                                    "--out", str(root / "data" / "packs" / "qwen4-35b-a3b-nvfp4"), "--compat-bf16"])
+        self.assertFalse(any(any(x.endswith("iq_pack.py") for x in c) for c in ran), "no IQ4_XS pack for this build")
+        self.assertIn(str(folder / qwen4_family.gguf_trunk_view("UD-IQ4_XS")), w["cfg"]["args"])
+
+    def test_nvfp4_is_refused_on_a_card_that_is_not_blackwell(self):
+        with self.assertRaises(SystemExit):
+            self.nvfp4_install(["sm_86"])
+        self.assertTrue(qwen4_family.build_offered("NVFP4", "cuda", ["sm_121"]))
+        self.assertFalse(qwen4_family.build_offered("NVFP4", "hip", ["gfx1201"]))
+        self.assertFalse(qwen4_family.build_offered("NVFP4", "cuda", ["sm_89", "sm_120"]))      # the first card counts (drafting.first_arch)
+        self.assertTrue(all(qwen4_family.build_offered(b, "cuda", ["sm_86"]) for b in qwen4_family.ALL_BUILDS if b != "NVFP4"))
 
     def test_the_install_writes_the_gguf_engine_arguments_and_the_mtp_runtime_key(self):
         rc, w, says, ran, downloaded, root = self.run_install()
@@ -604,7 +636,7 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(setup.qwen4_gguf_urls("shard1", quant)[-1], f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION}/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
 
     def test_the_quant_table_has_every_pin_filled(self):
-        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"))
+        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M", "NVFP4"))
         self.assertEqual(set(qwen4_family.GGUF_QUANTS), set(qwen4_family.GGUF_BUILDS))
         self.assertEqual(qwen4_family.GGUF_BUILD, qwen4_family.GGUF_BUILDS[0])                      # the default pick keeps the old name
         self.assertEqual(qwen4_family.GGUF_FILES["shard1"], qwen4_family.GGUF_QUANTS["UD-Q4_K_XL"]["shard1"])
@@ -614,14 +646,19 @@ class GgufBuild(unittest.TestCase):
         for b, q in qwen4_family.GGUF_QUANTS.items():
             name, size, sha = q["shard1"]
             self.assertTrue(size and re.fullmatch(r"[0-9a-f]{64}", sha), b)
-            self.assertEqual(qwen4_family.gguf_title(b), f"{b} (Unsloth GGUF)")
             self.assertEqual(qwen4_family.gguf_pack_name(b), f"pack-{b}")
-            self.assertEqual(qwen4_family.build_of_gguf_file(name), b)
-            self.assertEqual(qwen4_family.build_of_gguf_file("/x/" + qwen4_family.gguf_trunk_view(b)), b)
             self.assertEqual(qwen4_family.model_key(b), "qwen4-35b-a3b-" + b.lower())
             self.assertEqual(qwen4_family.build_of_model_name("qwen4-35b-a3b-" + b.lower()), b)
             self.assertTrue(qwen4_family.is_gguf_build(b) and qwen4_family.is_qwen4_model_path(name))
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
+            if qwen4_family.is_nvfp4_build(b):                  # on the UD-IQ4_XS trunk: the same shard 1 and trunk view (one download, one file)
+                self.assertEqual(q["shard1"], qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"])
+                self.assertEqual(qwen4_family.gguf_trunk_view(b), qwen4_family.gguf_trunk_view("UD-IQ4_XS"))
+                self.assertEqual(qwen4_family.gguf_remote(b)["shard1"], qwen4_family.gguf_remote("UD-IQ4_XS")["shard1"])
+                continue
+            self.assertEqual(qwen4_family.gguf_title(b), f"{b} (Unsloth GGUF)")
+            self.assertEqual(qwen4_family.build_of_gguf_file(name), b)
+            self.assertEqual(qwen4_family.build_of_gguf_file("/x/" + qwen4_family.gguf_trunk_view(b)), b)
         self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 4)
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, qwen4_family.GGUF_BUILDS)
@@ -656,8 +693,11 @@ class GgufBuild(unittest.TestCase):
         with qwen4_switch(False), mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
             s = M.Strata(HERE.parent)
             sizes = {b: s.own_size("qwen4-35b-a3b", b) for b in qwen4_family.GGUF_BUILDS}
-            self.assertEqual([sizes[b]["label"] for b in qwen4_family.GGUF_BUILDS], [f"{b} (Unsloth GGUF)" for b in qwen4_family.GGUF_BUILDS])
-            self.assertEqual([sizes[b]["arena_gb"] for b in qwen4_family.GGUF_BUILDS], [24.7, 20.5, 17.2, 15.1])
+            unsloth = [b for b in qwen4_family.GGUF_BUILDS if not qwen4_family.is_nvfp4_build(b)]
+            self.assertEqual([sizes[b]["label"] for b in unsloth], [f"{b} (Unsloth GGUF)" for b in unsloth])
+            self.assertEqual([sizes[b]["arena_gb"] for b in unsloth], [24.7, 20.5, 17.2, 15.1])
+            self.assertEqual(sizes["NVFP4"]["label"], "NVFP4 (RadixArk experts, Blackwell)")
+            self.assertGreater(sizes["NVFP4"]["download_gb"], sizes["UD-IQ4_XS"]["download_gb"] + 46)        # RadixArk's checkpoint on top of the IQ4_XS files
             self.assertGreater(sizes["UD-Q4_K_XL"]["download_gb"], sizes["UD-IQ4_XS"]["download_gb"])
             self.assertGreater(sizes["UD-IQ4_XS"]["download_gb"], sizes["UD-IQ3_XXS"]["download_gb"])
             self.assertGreater(sizes["UD-IQ3_XXS"]["download_gb"], sizes["UD-IQ2_M"]["download_gb"])
@@ -782,7 +822,10 @@ class GgufBuild(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "UD-Q4_K_XL")
             self.assertTrue(size["qwen4"])
             self.assertEqual(size["format"], "gguf")
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-4:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
+            with mock.patch("strata_control.drafting.detect_hardware", return_value=("cuda", ["sm_86"])):          # NVFP4 is listed on a Blackwell card only
+                self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-4:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
+            with mock.patch("strata_control.drafting.detect_hardware", return_value=("cuda", ["sm_120"])):
+                self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-2:], ["UD-IQ2_M", "NVFP4"])
             row = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
             self.assertFalse(row["recommended"])
             self.assertEqual(row["mode"], "hybrid")
@@ -821,7 +864,8 @@ class ConfigAndCatalog(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "Compact")
             self.assertEqual(size["download_gb"], round((11_489_329_152 + 11_520_226_288 + 893_190_144 + 375_226_368) / 1e9, 1))     # model + PLE-Q4 + Vision + MTP
             self.assertTrue(size["qwen4"])
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
+            with mock.patch("strata_control.drafting.detect_hardware", return_value=("cuda", ["sm_86"])):
+                self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M"])
         with qwen4_switch(False), mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
             fams = M.Strata(HERE.parent).own_families()
             self.assertNotIn("qwen4-35b-a3b", fams)

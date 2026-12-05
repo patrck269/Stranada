@@ -97,6 +97,8 @@ def add_parsers(sp, components_sp) -> list:
     add_build = components_sp.add_parser("add-build", help="use an engine you built on this computer (./setup --build): added as a local, unsigned engine "
                                                            "and used from now on; `strata components use newest` goes back")
     add_build.add_argument("folder", help="the folder with the engine program you built (strata, its libraries and BUILD.json)")
+    add_build.add_argument("--shape", default=None, help="the build is the engine of a model shape (-DSTRATA_GEOMETRY=q4_lite: --shape q4_lite), added beside that "
+                                                         "shape's released engines; a start checks its card list (BUILD.json archs) like any engine's")
     _common(add_build)
     return [update, comp_update, rollback, install_file, engines, use, remove, add_build]
 
@@ -441,10 +443,10 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
     ctx.serving = updater.serving_now
     _maybe_wait(a, ctx, machine)
     try:
-        added = local_engine.add_build(root, Path(a.folder), backend=a.backend, detected=None if a.backend else ctx.hardware.get("backend"))
+        added = local_engine.add_build(root, Path(a.folder), backend=a.backend, detected=None if a.backend else ctx.hardware.get("backend"), shape=a.shape)
     except local_engine.AddBuildError as exc:
         raise updater.UpdateError(str(exc), exc.exit_code) from None
-    out = lib.use_engine(ctx, lib.QWEN, added["folder"])
+    out = lib.use_engine(ctx, lib.SHAPE_PREFIX + a.shape if a.shape else lib.QWEN, added["folder"])
     if machine:
         print(json.dumps({"schema_version": 1, "ok": True, "added": added, **out}, ensure_ascii=False))
         return 0

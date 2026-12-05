@@ -119,6 +119,25 @@ class AddBuild(UpdaterCase):
         self.assertIn("LOCAL_ENGINE_BUILD", [i["code"] for i in report["issues"]])
         self.assertTrue(any(c.get("local_build") for c in report["components"]))
 
+    def test_a_shape_engine_build_goes_beside_the_shapes_engines_and_is_used_only_where_its_cards_are(self):
+        from strata_control import shape_engine
+        build = self.build()
+        (build / "strata-q4-lite").write_text("#!/bin/sh\necho 'strata-q4-lite 0.1.61'\n", encoding="utf-8")
+        out = self.add(build, shape="q4_lite")
+        base = shape_engine.root("q4_lite", self.components)
+        pkg = ec.read_manifest(base / "engine" / out["folder"], "strata-q4-lite")
+        self.assertEqual((pkg.shape, pkg.local), ("q4_lite", True))
+        self.assertIn("strata-q4-lite", [f[0] for f in pkg.files], "the shape's other program comes along")
+        self.assertFalse((self.components / "engine").exists() and any((self.components / "engine").glob("*-local")), "never in the Strata engine's folder")
+        lib.use_engine(self.ctx(), lib.SHAPE_PREFIX + "q4_lite", out["folder"])
+        self.assertEqual(shape_engine.find("q4_lite", self.components, backend=self.family["backend"]).root.name, out["folder"])
+        if self.family["backend"] == "cuda":                              # a card the build has no code for: refused at the start, not run
+            with mock.patch.object(ec, "cuda_archs_present", return_value=["sm_999"]):
+                with self.assertRaises(ec.EngineMissing):
+                    shape_engine.find("q4_lite", self.components, backend="cuda")
+        with self.assertRaises(local_engine.AddBuildError):
+            self.add(build, shape="Not A Shape")
+
 
 class BuildRecord(unittest.TestCase):
     def test_the_family_and_cards_from_build_json(self):

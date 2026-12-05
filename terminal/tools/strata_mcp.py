@@ -1020,6 +1020,9 @@ class Strata:
                or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family))
         if own:
             out = list(own["models"])
+            if own.get("qwen4"):                        # NVFP4 is offered on a Blackwell card only (qwen4_family.build_offered)
+                from strata_control import qwen4_family
+                out = [m for m in out if qwen4_family.build_offered(m)]
             if own.get("legacy_models"):                # Inkling-2-Mini: a quant that is no longer offered stays in the list while it is installed (never deleted, never recommended)
                 have = {c.stem[len("strata-"):] for c in self.configs()}
                 out += [m for m in own["legacy_models"] if (own.get("tag", "") + m).lower() in have]

@@ -330,6 +330,7 @@ BUILD_ABOUT = {
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
     "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): for 12 to 16 GB cards; prepared for the engine at install",
     "UD-IQ2_M": "Unsloth's UD-IQ2_M GGUF of the model (community-supported): the smallest, for cards under 16 GB; prepared for the engine at install",
+    "NVFP4": "RadixArk's NVFP4 experts on the UD-IQ4_XS trunk: NVIDIA Blackwell cards only (RTX 50, RTX PRO Blackwell); closer to the original model; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -340,7 +341,7 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M")      # Unsloth's quants (owner 2026-12-04: "all quants able to be picked"); the first is the default pick
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M", "NVFP4")      # Unsloth's quants (owner 2026-12-04: "all quants able to be picked"); the first is the default pick; NVFP4 on Blackwell only (build_offered)
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -360,6 +361,66 @@ GGUF_QUANTS = {
     "UD-IQ2_M": {"title": "UD-IQ2_M (Unsloth GGUF)", "hint": "the smallest, for cards under 16 GB", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 17.5, "trunk_view": 14_605_950_080, "pack": 819_995_961,
                  "shard1": ("Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", 15_092_736_096, "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38")},
 }
+
+# ---- NVFP4 (basalt-port B2, 2026-12-04): RadixArk's ModelOpt NVFP4 checkpoint supplies the 40 x 256 routed experts; everything else (dense layers, head, router, PLE table, picture reader,
+#: drafter) is the UD-IQ4_XS build's, so it shares that build's shard 1 and trunk view (`trunk_of`).  Install downloads the checkpoint's 11 safetensors shards (pinned revision, sha256 = the LFS oids)
+#: and runs tools/nvfp4_local_pack.py pack --dense-gguf <the IQ4_XS trunk view> --compat-bf16: experts.bin is 40 x 256 blobs of 1,769,488 B (NVFP4 gate/up/down + the 16-byte scale tail).
+#: Offered only where the first card is Blackwell sm_120 / sm_121 (build_offered, the card list of drafting.detect_hardware): the FP4 prompt kernels (STRATA_PREFILL_NVFP4=w4a4) and the tensor-core
+#: decode (STRATA_NVFP4_DEC_SM120) need it, and on other cards the NVFP4 experts are only ~4% bigger than IQ4_XS's with no speed to gain.  top1 / kl: not probed yet (B5).
+NVFP4_BUILD = "NVFP4"
+NVFP4_ARCHS = ("sm_120", "sm_121")
+NVFP4_REPO = "RadixArk/Qwen4-35B-A3B-NVFP4"
+NVFP4_REVISION = "7d83fac3c8f038eebf69d6373e332853fb5001a7"
+NVFP4_DIR = "radixark-nvfp4"                                  # the checkpoint's folder beside the GGUF shards; not needed again once the pack is written
+NVFP4_PACK_TOOL = "tools/nvfp4_local_pack.py"
+NVFP4_EXPERTS_BYTES = 40 * 256 * 1_769_488                    # experts.bin
+#: file name -> (bytes, sha256 = the LFS oid at NVFP4_REVISION); only these are fetched (no config, tokenizer or vision files: the trunk view has them)
+NVFP4_FILES = {
+    "model.safetensors.index.json": (13_708_825, "d9a3a102b669ec1be69fb9fd532e4f8dab63a6505240c677ae3a276ab215294c"),
+    "model-00001-of-00011.safetensors": (4_320_101_152, "566336d97ebfd9aeb83093cf024d40a73240790201dc6c4010e3aa442f189f63"),
+    "model-00002-of-00011.safetensors": (4_320_101_160, "8cb0444328c504137fca8ade50c3b4a9f6220cdd94c4a41e25a0bd77d30d5ab5"),
+    "model-00003-of-00011.safetensors": (4_320_101_160, "af172e98b6e71431dcaf0ce3c54c418af3b5771703d15d6bb11c19e52de9d35a"),
+    "model-00004-of-00011.safetensors": (4_320_101_168, "082608a9178ef1ef898637e4efcdf538db94a22257f704cc9d359254e13950f3"),
+    "model-00005-of-00011.safetensors": (3_200_074_952, "8fbb9547980711d6650a4711561d72df9495c657912726d5c567cf24070a970b"),
+    "model-00006-of-00011.safetensors": (5_001_858_732, "ffb28872f4e6b7ded5d607543b3efe7a2e4227997cd6688b8d3a22da18c4899f"),
+    "model-00007-of-00011.safetensors": (5_003_655_704, "a9c6ee89bdf9226257a667c6dde66d8a9ae981f1ae8282a8c8937439642b5bd3"),
+    "model-00008-of-00011.safetensors": (4_985_053_736, "44312db528b88f06f84f33a2b18a5c8635ecbfa9d56fbfb10ab4474d2564239d"),
+    "model-00009-of-00011.safetensors": (5_003_360_472, "268bd47f06b70c160ecd70a151e2ed5cc18c30af3c3b3f939b7841445fc8a307"),
+    "model-00010-of-00011.safetensors": (4_783_456_968, "6679357c331d9c9939dfef1ae087a025c5160d9f7583a08cf915c56d92a885ba"),
+    "model-00011-of-00011.safetensors": (1_620_050_576, "7b9c7021126ca84d276d0be9e93030d1b747985c794ed360cd7630d307172623"),
+}
+NVFP4_DOWNLOAD_BYTES = sum(size for size, _ in NVFP4_FILES.values())
+GGUF_QUANTS[NVFP4_BUILD] = {"title": "NVFP4 (RadixArk experts, Blackwell)", "hint": "NVIDIA Blackwell cards only (RTX 50, RTX PRO Blackwell)", "top1": None, "kl": None,
+                            "vram_min_gib": 21.0, "extra_gb": GGUF_QUANTS["UD-IQ4_XS"]["extra_gb"] + NVFP4_EXPERTS_BYTES / 1e9, "trunk_view": GGUF_QUANTS["UD-IQ4_XS"]["trunk_view"],
+                            "pack": GGUF_QUANTS["UD-IQ4_XS"]["pack"] + NVFP4_EXPERTS_BYTES, "shard1": GGUF_QUANTS["UD-IQ4_XS"]["shard1"], "trunk_of": "UD-IQ4_XS"}
+
+
+def is_nvfp4_build(build) -> bool:
+    return build == NVFP4_BUILD
+
+
+def build_offered(build, backend=None, archs=None) -> bool:
+    """Is `build` offered on this computer: every build is, except NVFP4, which needs a Blackwell card (the first card's architecture sm_120 or sm_121).  `backend` and `archs` default to
+    strata_control.drafting.detect_hardware()'s answer, the card detection the drafters use."""
+    if not is_nvfp4_build(build):
+        return True
+    from strata_control import drafting
+    if archs is None:
+        found, archs = drafting.detect_hardware()
+        backend = backend or found
+    return str(backend or "").strip().lower() == "cuda" and drafting.first_arch(archs) in NVFP4_ARCHS
+
+
+def nvfp4_urls(name: str) -> list[str]:
+    """Where one file of the NVFP4 checkpoint comes from: a source the person or the feed lists it under (sources() files map), then RadixArk's repo at the pinned revision."""
+    out: list = []
+    for src in sources():
+        listed = (src.get("files") or {}).get(name)
+        if listed:
+            out += [listed] if isinstance(listed, str) else list(listed)
+    return out + [f"https://huggingface.co/{NVFP4_REPO}/resolve/{NVFP4_REVISION}/{name}"]
+
+
 #: the files every quant shares, by role -> (local name, bytes, sha256).  Shard 2 (the PLE / n-gram table, IQ4_NL) is BYTE-IDENTICAL in every quant: ONE local name and one download per folder (it keeps the
 #: name it always had, so an existing UD-Q4_K_XL install is already complete); the picture reader is one file at the repo root; `mtp` is Unsloth's optional sidecar (the drafter is built, see GGUF_MTP_CHAIN).
 #: `shard1` here is the DEFAULT build's (the old single-build name; gguf_files(build) swaps in another quant's).
@@ -569,7 +630,7 @@ def gguf_remote(build=None) -> dict:
     """role -> the path of the file in the repo, for one quant (shard 2 is the same bytes in every folder: one fetch)."""
     q = _quant(build)
     out = dict(GGUF_REMOTE)
-    out["shard1"] = q + "/" + gguf_files(q)["shard1"][0]
+    out["shard1"] = GGUF_QUANTS[q].get("trunk_of", q) + "/" + gguf_files(q)["shard1"][0]
     return out
 
 
@@ -578,8 +639,9 @@ def gguf_pack_name(build=None) -> str:
 
 
 def gguf_trunk_view(build=None) -> str:
-    """The prepared trunk view's file name: `trunk40.gguf` for the default build (what every earlier install wrote), `trunk40-<quant>.gguf` for another, so two quants share one folder."""
-    q = _quant(build)
+    """The prepared trunk view's file name: `trunk40.gguf` for the default build (what every earlier install wrote), `trunk40-<quant>.gguf` for another, so two quants share one folder.  A build
+    on another quant's trunk (NVFP4: UD-IQ4_XS) uses that quant's file."""
+    q = GGUF_QUANTS[_quant(build)].get("trunk_of", _quant(build))
     return GGUF_TRUNK_VIEW if q == GGUF_BUILD else GGUF_TRUNK_VIEW.replace(".gguf", "-" + q + ".gguf")
 
 
@@ -589,6 +651,9 @@ def gguf_title(build=None) -> str:
 
 def gguf_about(build=None) -> str:
     q = _quant(build)
+    if is_nvfp4_build(q):
+        return ("RadixArk's NVFP4 experts on Unsloth's UD-IQ4_XS trunk, community-supported (the same engine reads it, Blackwell cards only); setup downloads RadixArk's checkpoint and prepares "
+                "the pack, which takes a while")
     return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
 
 
