@@ -328,6 +328,12 @@ public:
     /// What the cache holds in RAM: its images, the retained K/V and the pool's idle bytes
     size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
     size_t size() const { return entries_.size(); }
+    /// f(const SavedConversation&) over every parked conversation, least recently active first.  The cache must not change
+    /// while f runs (the serve loop's FLUSH writes each one to the SSD tier from here).
+    template <class F>
+    void for_each_parked(F f) const {
+        for (const auto& e : entries_) f(e);
+    }
     size_t evictions() const { return evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {

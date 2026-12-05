@@ -60,7 +60,7 @@ struct RopeScaling {
     double freq_base = 1e7;    ///< `rope.freq_base` (the value pinned by `qsa_freq_base()`)
     double factor = 1.0;       ///< `--rope-scale`: how far past the trained context the run goes
     double freq_scale_in = 0;  ///< `--rope-freq-scale`: the raw knob; 0 = 1/factor
-    double orig_ctx = 262144;  ///< `--yarn-orig-ctx`: the context the model was trained over
+    double orig_ctx = 262144;  ///< `--yarn-orig-ctx`: the context the model was trained over (the model file's when it says, see `rope_trained_context`)
     double ext_factor = 0;     ///< `--yarn-ext-factor`: correction depth; 0 = off, 1 = full YaRN
     double attn_factor = 1.0;  ///< `--yarn-attn-factor`: extra magnitude scale
     double beta_fast = 32.0;   ///< `--yarn-beta-fast`
@@ -94,6 +94,16 @@ struct RopeScaling {
         return a;
     }
 };
+
+/// The context the model was trained over, from its file's keys (0 = the key is absent): `rope.scaling.original_context_length`
+/// when the file names one (a model that ships its own extension), else `<arch>.context_length` - llama.cpp's n_ctx_orig_yarn, and
+/// the split engine's `choose_rope`.  0 when neither is usable: `RopeScaling`'s 262144 default then stays.  Flash-Next files say
+/// 262144 here; Qwen4-35B-A3B's say 1048576, so a 1M context there is inside the trained range and runs with no scaling.
+inline double rope_trained_context(double original_context_length, double context_length) {
+    if (std::isfinite(original_context_length) && original_context_length >= 1) return original_context_length;
+    if (std::isfinite(context_length) && context_length >= 1) return context_length;
+    return 0;
+}
 
 /// The ramp between extrapolation (1) and interpolation (0), in float32: `1 - clamp((pair - low) / max(0.001, high - low), 0, 1)`.  The 0.001
 /// floor on the denominator is part of the contract: `corr_dims` can produce low == high.

@@ -475,6 +475,26 @@ public:
             if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
         return out;
     }
+    /// An entry already holds this conversation: its live tokens start with `ids` (the same or a continuation), the same
+    /// steering, and its pictures below ids.size() are exactly `imgs`.  It serves every resume a new spill of `ids` could, so a
+    /// flush (the serve loop's FLUSH) does not write one.  Read-only; no LRU effect.
+#ifdef STRATA_WITH_LOOP
+    bool covers(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                uint64_t loop_key = 0) const {
+#else
+    bool covers(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) const {
+#endif
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& e : entries_) {
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
+            if (e.cvec != cvec) continue;
+#endif
+            if (conversation_covers(e.live, ids, imgs)) return true;
+        }
+        return false;
+    }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
     size_t clear() {
         std::lock_guard<std::mutex> lk(mu_);

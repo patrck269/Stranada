@@ -38,6 +38,7 @@ import base64
 import hashlib
 import hmac
 import codecs
+import ipaddress
 import json
 import math
 import os
@@ -898,6 +899,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_flush = False           # it knows FLUSH: its conversations to the persistent SSD tier before a stop (READY ... flush)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -985,6 +987,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_flush = "flush" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1494,6 +1497,49 @@ class StrataEngine:
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
+
+    FLUSH_WAIT_S = 120.0                 # how long the engine may take to answer FLUSH
+
+    def flush(self, timeout: float | None = None) -> dict:
+        with self._exclusive_control():
+            return self._flush(self.FLUSH_WAIT_S if timeout is None else timeout)
+
+    def _flush(self, timeout: float) -> dict:
+        """`FLUSH` between requests (the caller holds the service's FIFO), before a graceful stop: the engine writes every
+        conversation worth keeping - the main session's, its idle batch slots', the parked ones - to its persistent SSD tier
+        (--conversation-spill-persist), so its next start resumes them instead of reading their prompts again; without that
+        tier it does nothing.  -> {"written", "bytes", "ms", "on_ssd", "not_worth", "failed", "persistent"}.  ValueError with
+        the engine's reason when it refused; EngineDied when it ended, or gave no valid answer within `timeout` (it is then
+        ended: the two sides lost step)."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        try:
+            self.proc.stdin.write("FLUSH\n")
+            self.proc.stdin.flush()
+        except OSError:
+            raise self._engine_died() from None
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                line = ""
+            if line is None:
+                raise self._engine_died()
+            f = line.split()
+            head = f[0] if f else ""
+            if head == "ERR":
+                raise ValueError(line.strip()[4:].strip() or "the engine refused FLUSH")
+            if head == "FLUSHED" and len(f) == 8 and all(x.isdigit() for x in f[1:3] + f[4:]):
+                try:
+                    ms = float(f[3])
+                except ValueError:
+                    ms = -1.0
+                if math.isfinite(ms) and ms >= 0:
+                    return {"written": int(f[1]), "bytes": int(f[2]), "ms": ms, "on_ssd": int(f[4]),
+                            "not_worth": int(f[5]), "failed": int(f[6]), "persistent": f[7] == "1"}
+            if time.monotonic() >= deadline:
+                raise self._silent(f"the engine did not finish FLUSH within {timeout:.0f} s")
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
@@ -5470,6 +5516,41 @@ class Service:
                 ctl.release()
             self.fifo.release()
 
+    flush_wait_s = 120.0                                 # POST /strata/flush and /strata/shutdown: how long a running request is waited for
+    stop_flushed = False                                 # POST /strata/shutdown flushed already: the clean stop it starts does not again
+    on_stop_request = None                               # _main's clean stop (Ctrl+C's path), for POST /strata/shutdown
+
+    def flush_conversations(self, wait_s: float | None = None) -> dict:
+        """POST /strata/flush, and before a graceful stop (POST /strata/shutdown, Ctrl+C, SIGTERM, the server's own unload): the
+        engine writes the conversations it holds to its persistent SSD tier (--conversation-spill-persist), so its next start
+        resumes them instead of reading their prompts again.  A running request finishes first (up to wait_s, default
+        flush_wait_s).  -> {"status": "flushed" | "not loaded" | "unsupported", and the engine's counts}.  ModelBusy when a
+        request still runs then; EngineDied or ValueError from the engine."""
+        if not self.loaded():
+            return {"status": "not loaded"}
+        if not getattr(self.engine, "can_flush", False):
+            return {"status": "unsupported"}
+        if not self.fifo.acquire(timeout=self.flush_wait_s if wait_s is None else max(0.0, wait_s)):
+            raise ModelBusy("a request is still running; the conversations were not flushed")
+        try:
+            return self._flush_held()
+        finally:
+            self.fifo.release()
+
+    def _flush_held(self) -> dict:
+        """flush_conversations() with the FIFO held (unload() holds it already)."""
+        if not self.loaded():
+            return {"status": "not loaded"}
+        if not getattr(self.engine, "can_flush", False):
+            return {"status": "unsupported"}
+        out = self.engine.flush()
+        if out["persistent"]:
+            print(f"[strata] conversations kept on the SSD for the next start: {out['written']} written "
+                  f"({out['bytes'] >> 20} MiB) in {out['ms'] / 1000:.1f} s, {out['on_ssd']} already there, "
+                  f"{out['not_worth']} short enough to read again"
+                  + (f", {out['failed']} could not be written" if out["failed"] else ""), flush=True)
+        return {"status": "flushed", **out}
+
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -5574,6 +5655,10 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
+            try:                                                # the conversations survive the stop (a persistent SSD tier)
+                self._flush_held()
+            except (EngineDied, ValueError) as e:
+                print(f"[strata] the conversations were not kept on the SSD before the unload: {e}", flush=True)
             self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
@@ -8376,6 +8461,9 @@ def make_handler(svc: Service):
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
+            if path in ("/strata/flush", "/strata/shutdown"):
+                self._strata_flush(stop=path == "/strata/shutdown")
+                return
             reserved = False
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
@@ -8654,6 +8742,40 @@ def make_handler(svc: Service):
                                                       f"config's trusted_origins)"}})
                 return False
             return True
+
+        def _strata_flush(self, stop: bool):
+            """POST /strata/flush: the engine's conversations go to its persistent SSD tier (--conversation-spill-persist); the
+            server goes on.  POST /strata/shutdown: no new request is taken, the running ones finish (up to flush_wait_s), the
+            conversations are flushed, the answer goes out, and the server then stops as on Ctrl+C - a supervisor's graceful
+            stop (llama-swap's cmdStop: terminal/serve/stop_flush.py).  JSON, from this PC only."""
+            if not self._control_body() or not self._own_page("the conversations can be flushed or the server stopped"):
+                return
+            try:
+                peer = ipaddress.ip_address(self.client_address[0].split("%")[0])
+                peer = getattr(peer, "ipv4_mapped", None) or peer
+                local = peer.is_loopback
+            except ValueError:
+                local = False
+            if not local:
+                self._json(403, {"error": {"message": "the conversations can be flushed or the server stopped only from this PC"}})
+                return
+            if stop and not callable(svc.on_stop_request):
+                self._json(501, {"error": {"message": "this server cannot be stopped over HTTP"}})
+                return
+            if stop and svc.begin_drain():
+                svc.wait_for_drain(svc.flush_wait_s)
+            try:
+                code, body = 200, svc.flush_conversations()
+            except ModelBusy as e:
+                code, body = 409, {"error": {"type": "model_busy", "message": str(e)}}
+            except (EngineDied, ValueError) as e:
+                code, body = 503, {"error": {"type": "server_error", "message": str(e)}}
+            if stop:
+                svc.stop_flushed = code == 200
+                body = {**body, "stopping": True}
+            self._json(code, body)
+            if stop:
+                svc.on_stop_request()
 
         def _config_get(self):
             if not svc.config_path:
@@ -10470,6 +10592,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)
+    svc.on_stop_request = lambda: request_stop("shutdown")   # POST /strata/shutdown takes Ctrl+C's path once it has flushed
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
@@ -10545,6 +10668,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
+        if not svc.stop_flushed:                        # the conversations survive the stop (a persistent SSD tier; nothing
+            try:                                        # without one), but a request still running is not waited for long
+                svc.flush_conversations(wait_s=5)
+            except KeyboardInterrupt:                   # a second Ctrl+C: no flush
+                pass
+            except (EngineDied, ValueError, ModelBusy) as e:
+                print(f"[strata] the conversations were not kept on the SSD: {e}", flush=True)
         closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:

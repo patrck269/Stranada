@@ -21,6 +21,8 @@ if(STRATA_BUILD_TESTS)
   strata_clean_p2_test(dequant_vectors_test ${_cp2_dir}/dequant_vectors_test.cpp)
   # P-2: kernels/rope_yarn_math.hpp
   strata_clean_p2_test(rope_yarn_golden_test ${_cp2_dir}/rope_yarn_golden_test.cpp)
+  # kernels/rope_scaling.hpp rope_trained_context: the model file's trained context
+  strata_clean_p2_test(rope_trained_context_test ${_cp2_dir}/rope_trained_context_test.cpp)
   # P-1: hip_compat/dp4a_rdna1.hpp, host emulation of the RDNA1 form
   if(NOT MSVC)   # the host emulation uses GNU inline asm
   strata_clean_p2_test(dp4a_rdna1_host_test ${_cp2_dir}/dp4a_rdna1_host_test.cpp)

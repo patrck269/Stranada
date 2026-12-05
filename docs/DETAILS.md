@@ -428,6 +428,17 @@ curl -X POST -H "Content-Type: application/json" localhost:8080/unload
 Monitor shows the state. Unloading ends the engine process and the image encoder, so their VRAM and RAM return at once. The
 model files stay in the OS file cache, so loading again takes seconds while that RAM is not needed elsewhere.
 
+**Conversations kept across a stop** (with `--conversation-spill-persist`). Before the engine ends gracefully (`POST /unload`, the
+idle unload, Ctrl+C, SIGTERM, Ctrl+Break, the console's close) the server asks it to write the conversations it holds to the
+persistent SSD tier: the live one, each idle `--batch` slot's and every parked one, except those too short to be worth a file and
+those the SSD already holds (the same tokens or a continuation). The next start resumes them from the SSD. Nothing is written
+during requests, and without a persistent tier nothing happens. `POST /strata/flush` does the same while the server keeps
+running; `POST /strata/shutdown` lets running requests finish (up to 120 s), flushes and then stops the server. Both take only
+JSON from this PC. A supervisor that ends the server without a signal it can handle (llama-swap on Windows: `taskkill /f`) can
+run `terminal/serve/stop_flush.py --port <port> --pid <pid>` instead: it calls `/strata/shutdown`, waits for the server to end,
+and ends it the hard way only if it does not. For llama-swap: `cmdStop` with `--port ${PORT} --pid ${PID}`, and an
+`unloadTimeout` above 200 s. A crash, a hard kill or a power loss still loses what was only in RAM.
+
 **Lazy start.** `terminal/serve/server.py --engine strata --config strata-<model>.json --lazy` (or `"lazy_load": true`) starts the HTTP
 API without the engine or the vision encoder. The first generation request or `POST /load` loads them, including
 `before_load` and `min_free_vram_mib`. `POST /v1/load` and `/v1/unload` are JSON control aliases (they need the API key,
@@ -716,8 +727,11 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
 - Source setup: `START-HERE.bat --setup --context 393216` picks yarn and derives the factor (final context / 262,144, at least 1).
   `--rope-scaling` and `--rope-scale` override; an explicit `--rope-scaling none` for a context past 262,144 is refused.
 - Engine flags: `--rope-scaling none|linear|yarn`, `--rope-scale F`, `--rope-freq-base`, `--rope-freq-scale`,
-  `--yarn-orig-ctx` (262,144), `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-fast` (32), `--yarn-beta-slow` (1).
-  A fine-tune's `rope.scaling.*` keys are the defaults the flags override.
+  `--yarn-orig-ctx` (the model file's trained context, else 262,144), `--yarn-ext-factor`, `--yarn-attn-factor`,
+  `--yarn-beta-fast` (32), `--yarn-beta-slow` (1). A fine-tune's `rope.scaling.*` keys are the defaults the flags override.
+- The trained context is the file's `rope.scaling.original_context_length`, else its `<arch>.context_length` (llama.cpp's
+  rule): 262,144 for Flash-Next, 1,048,576 for Qwen4-35B-A3B, so Qwen4 needs no scaling up to 1M and the engine no
+  longer warns there.
 - Within the trained range a scaled run is a slightly different model, so setup turns scaling on only past 262,144.
   Pictures read the same scaled table; that is unmeasured, and the evidence in History is all text.
 

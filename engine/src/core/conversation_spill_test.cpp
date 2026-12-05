@@ -131,6 +131,24 @@ int main() {
             for (size_t k = 0; k < s.size(); ++k) if (s.entry(k).live.ids.size() == 3) short_one = true;
             check(s.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7}, {}, true).tokens == 6 && !short_one, "adopt: the newest serves the conversation");
         }
+        {   // FLUSH: an entry holding the conversation (the same tokens or a continuation, same steering and pictures) covers it
+            ConversationSpill s;
+            std::string e4;
+            size_t ad = 0;
+            check(s.open(proot, cap, e4, nullptr, &A, &ad), "covers: open");
+            while (s.size() > 0) s.drop(0);
+            check(!s.covers({1, 2, 3}, {}, true), "covers: an empty tier holds nothing");
+            SavedConversation pic = img({1, 2, 3, 4}, 1);
+            pic.live.imgs = {{1, 77}};
+            check(s.put(img({10, 11, 12, 13}, 1), A, e4) && s.put(pic, A, e4) && s.size() == 2, "covers: two spilled");
+            check(s.covers({10, 11, 12, 13}, {}, true) && s.covers({10, 11}, {}, true), "covers: the same tokens and a prefix are held");
+            check(!s.covers({10, 11, 12, 13, 14}, {}, true), "covers: a continuation is not (it is written)");
+            check(!s.covers({10, 11, 12}, {}, false), "covers: other steering is not");
+            check(!s.covers({10, 9}, {}, true) && !s.covers({}, {}, true), "covers: other tokens, or none, are not");
+            check(s.covers({1, 2, 3}, {{1, 77}}, true) && s.covers({1}, {}, true), "covers: the pictures below the prefix match");
+            check(!s.covers({1, 2, 3}, {}, true) && !s.covers({1, 2, 3}, {{1, 78}}, true), "covers: a picture missing or another is not");
+            check(s.size() == 2, "covers: read-only");
+        }
         {   // #6833: two agents on one engine for a long time: the folder never passes the cap, and an appending conversation keeps one entry
             ConversationSpill s;
             std::string e3;
