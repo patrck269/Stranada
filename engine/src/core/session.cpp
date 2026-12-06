@@ -46,8 +46,9 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
 /// ONE ROPE TABLE PER DEVICE AND CONTEXT, NOT PER SESSION.  The table is `max_cells x n_rot/2` cos and sin, built from
 /// the process's rope scaling: 256 MiB at 1M cells, the same bytes in every session.  The first session carved on a
 /// device owns it (the solo session, or a stage's own); every later one there - the --batch slots - borrows it, as the
-/// session's other QSA layers and the MTP drafter already borrow their session's.  Sessions live as long as the
-/// process (nothing calls session_release before exit), so the owner outlives its borrowers.
+/// session's other QSA layers and the MTP drafter already borrow their session's.  The engine carves the owner before
+/// any slot and frees nothing before exit (the main arena last), so the owner outlives its borrowers; `session_release`
+/// of an owner drops its entry, so a session carved after that builds its own table instead of borrowing freed memory.
 struct RopeOwner {
     int dev;
     int64_t cells;
@@ -182,11 +183,15 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
-        }
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (!q.owns_rope) continue;
+        strata::kernels::rope_table_release(q.cos_tab);
+        std::vector<RopeOwner>& v = rope_owners();
+        for (size_t i = v.size(); i-- > 0;)
+            if (v[i].st == &q) v.erase(v.begin() + (ptrdiff_t) i);
+        q.owns_rope = false;
+    }
 }
 
 #if defined(STRATA_GPU_METAL)
