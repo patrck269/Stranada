@@ -88,6 +88,7 @@
 #pragma once
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/qsa_idx_q8.hpp"
 
 #include <cstdint>
 

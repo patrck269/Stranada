@@ -76,7 +76,7 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
-            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
+            !product(pooled_bytes, {tokens / (uint64_t) block + 1, strata::kernels::qsa_idx_row_bytes(g.idx_key_dim)}))
             return fail(error, "invalid indexer running-state target");
     }
     return true;
@@ -464,7 +464,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error) ||
             !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error) ||
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
-        if (!c.ids.empty()) {
+        // the saved `dead` row into the pooled row the next token fills; STRATA_IDX_Q8 does not keep that row (every
+        // scorer reads `dead` at n_bid: qsa_idx_q8.hpp)
+        if (!c.ids.empty() && !strata::kernels::qsa_idx_q8()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
         }
@@ -495,7 +497,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         const auto& b = owned(to, j);
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
-        if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
+        if (!ids.empty() && !strata::kernels::qsa_idx_q8()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
         }

@@ -101,6 +101,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/qsa_idx_q8.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -5883,6 +5884,27 @@ int main(int argc, char** argv) {
     strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
     strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();   // the model file's PLE hash constants when it has them
     int64_t K = g.n_expert_used;
+    // STRATA_IDX_Q8=1 (strata/kernels/qsa_idx_q8.hpp): the QSA indexer's pooled keys as int8 rows, 132 instead of 512 bytes
+    // a block: a 1M session's keys on Qwen4-35B-A3B take 330 MiB of VRAM instead of 1.25 GiB.  Opt-in (the selection
+    // reads quantized keys); set before any session is sized.  The reference indexer kernels read fp32 rows only.
+    if (const char* iq = std::getenv("STRATA_IDX_Q8"); iq != nullptr && iq[0] != '\0' && iq[0] != '0') {
+        const char* why = nullptr;
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+        why = "this build (CUDA only)";
+#else
+        if (!o.native_qsa_indexer) why = "the native indexer is off";
+        else if (o.no_fast_select) why = "--no-fast-select";
+        else if (std::getenv("STRATA_IDX_FP16_CHECK") != nullptr) why = "STRATA_IDX_FP16_CHECK";
+#endif
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata generate: STRATA_IDX_Q8=1 is off: %s; the indexer keys stay fp32\n", why);
+        } else {
+            strata::kernels::qsa_idx_q8_set(true);
+            std::fprintf(stderr, "strata generate: STRATA_IDX_Q8=1: the QSA indexer keys are int8 rows (%llu of %llu bytes a "
+                                 "block)\n", (unsigned long long) strata::kernels::qsa_idx_row_bytes_for(g.idx_key_dim, true),
+                         (unsigned long long) strata::kernels::qsa_idx_row_bytes_for(g.idx_key_dim, false));
+        }
+    }
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -14506,6 +14528,8 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                // STRATA_IDX_Q8: another pooled-key format (named only when on: the default fingerprint stays the same)
+                if (strata::kernels::qsa_idx_q8()) c.switches.push_back({"idx_q8", 1});
 #ifdef STRATA_WITH_LOOP
                 if (strata::kernels::loop_adapter().loaded()) {
                     const auto& lad = strata::kernels::loop_adapter();
@@ -24295,9 +24319,9 @@ int main(int argc, char** argv) {
                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
-                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
-                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
-                                           h_pool_full);
+                    const size_t row = (size_t) strata::kernels::qsa_idx_row_bytes(qs.idx_dim);
+                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * row, h_pool);
+                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * row, h_pool_full);
                     // KV streaming: the host copy is the identity layout and holds every cell
                     for (const auto& [pool, w] : kv_arrays(st)) {
                         h_kv = hash_cells(pool, w, 0, L, h_kv);

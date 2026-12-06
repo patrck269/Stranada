@@ -43,6 +43,28 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
 }
 
+/// ONE ROPE TABLE PER DEVICE AND CONTEXT, NOT PER SESSION.  The table is `max_cells x n_rot/2` cos and sin, built from
+/// the process's rope scaling: 256 MiB at 1M cells, the same bytes in every session.  The first session carved on a
+/// device owns it (the solo session, or a stage's own); every later one there - the --batch slots - borrows it, as the
+/// session's other QSA layers and the MTP drafter already borrow their session's.  Sessions live as long as the
+/// process (nothing calls session_release before exit), so the owner outlives its borrowers.
+struct RopeOwner {
+    int dev;
+    int64_t cells;
+    const QsaState* st;
+};
+std::vector<RopeOwner>& rope_owners() {
+    static std::vector<RopeOwner> v;
+    return v;
+}
+const QsaState* rope_owner(int64_t max_cells) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+    for (const RopeOwner& o : rope_owners())
+        if (o.dev == dev && o.cells == max_cells) return o.st;
+    return nullptr;
+}
+
 }  // namespace
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
@@ -69,9 +91,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
+    // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K), and a later session on
+    // the same device borrows the first session's (rope_owner).
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+        n += qsa_state_bytes(g, max_cells, rope_owner(max_cells) == nullptr) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -122,7 +145,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
+    const QsaState* borrowed = rope_owner(max_cells);
+    const uint64_t first = qsa_state_bytes(g, max_cells, borrowed == nullptr), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
@@ -137,8 +161,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? borrowed : &s.qsa_states[s.qsa_ord0]) == 0)
             return 0;
+    if (borrowed == nullptr && s.qsa_alloc > 0) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) rope_owners().push_back({dev, max_cells, &s.qsa_states[s.qsa_ord0]});
+        else cudaGetLastError();
+    }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));

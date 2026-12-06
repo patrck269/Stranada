@@ -189,6 +189,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # same ids, including the rows past 524,288 cells where its sampling stride doubles
     add_test(NAME qsa_topk_active_parity_sample COMMAND qsa_topk_active_parity)
     set_tests_properties(qsa_topk_active_parity_sample PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_TOPK_SAMPLE=1")
+    # STRATA_IDX_Q8: the indexer's int8 pooled rows - the writers against the host quantizer, every int8-aware scorer
+    # against the fp32 scorer on the dequantized rows (bitwise), and the selection against the fp32 keys (synthetic)
+    add_executable(qsa_idx_q8_parity src/kernels/qsa_idx_q8_parity.cpp)
+    target_include_directories(qsa_idx_q8_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_idx_q8_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME qsa_idx_q8_parity COMMAND qsa_idx_q8_parity)
+    set_tests_properties(qsa_idx_q8_parity PROPERTIES SKIP_RETURN_CODE 77)
     # STRATA_QSA_SLOTS: a batch window's scores, top-k and attention as one launch over rows of different slots
     # against one call per row, bitwise (synthetic, no model)
     add_executable(qsa_slots_parity src/kernels/qsa_slots_parity.cpp)
