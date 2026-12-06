@@ -1930,9 +1930,17 @@ uint64_t gdn_set_bytes(size_t T) {
     return a.used;
 }
 // The prompt's block scores are `sel_batch` rows of `max_blocks` floats, in the buffers the prompt path borrows from the
-// expert cache: 256 rows are 64 MiB at a 256K context and 256 MiB at 1M.  Past 256K fewer rows take a call (a multiple of
-// 16, the tensor-core scorer's query tile); every query's scores and selection are its own, so the cells are the same.
+// expert cache: 256 rows are 64 MiB at a 256K context and 256 MiB at 1M.  STRATA_SEL_ROWS_CAP=1 (opt-in): past 256K fewer
+// rows take a call (a multiple of 16, the tensor-core scorer's query tile, within 72 MiB); every query's scores and selection
+// are its own.  Off by default: the smaller scratch region also shrinks the PLE and MTP sub-batches sized from
+// `region_bytes`, which moves a 1M context's outputs in the last bits (RTX 3090, 4 x 1M, --deterministic: 7 of 8 greedy
+// replies identical, the 16K log not), for a loan 11 slots smaller there.
 int64_t sel_batch_for(int64_t max_blocks) {
+    static const bool cap = [] {
+        const char* v = std::getenv("STRATA_SEL_ROWS_CAP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!cap) return 256;
     constexpr uint64_t kBudget = 72ull << 20;   // 256 rows up to a 256K context (65,538 blocks: 64 MiB)
     const uint64_t rows = kBudget / ((uint64_t) std::max<int64_t>(max_blocks, 1) * sizeof(float));
     return std::clamp<int64_t>((int64_t) (rows / 16 * 16), 16, 256);
