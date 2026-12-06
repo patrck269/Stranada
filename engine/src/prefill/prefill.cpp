@@ -1599,7 +1599,7 @@ struct Prefill::Impl {
     float* tp_ref_sc = nullptr;           // STRATA_SELECT_TWO_PASS_CHECK=1 when m.attn is too small: today's row and ids
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
-    int64_t sel_batch = 256, max_blocks = 0;
+    int64_t sel_batch = 256, max_blocks = 0;   // (init sets sel_batch_for(max_blocks))
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE
@@ -1928,6 +1928,22 @@ uint64_t gdn_set_bytes(size_t T) {
     a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     return a.used;
+}
+// The prompt's block scores are `sel_batch` rows of `max_blocks` floats, in the buffers the prompt path borrows from the
+// expert cache: 256 rows are 64 MiB at a 256K context and 256 MiB at 1M.  STRATA_SEL_ROWS_CAP=1 (opt-in): past 256K fewer
+// rows take a call (a multiple of 16, the tensor-core scorer's query tile, within 72 MiB); every query's scores and selection
+// are its own.  Off by default: the smaller scratch region also shrinks the PLE and MTP sub-batches sized from
+// `region_bytes`, which moves a 1M context's outputs in the last bits (RTX 3090, 4 x 1M, --deterministic: 7 of 8 greedy
+// replies identical, the 16K log not), for a loan 11 slots smaller there.
+int64_t sel_batch_for(int64_t max_blocks) {
+    static const bool cap = [] {
+        const char* v = std::getenv("STRATA_SEL_ROWS_CAP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!cap) return 256;
+    constexpr uint64_t kBudget = 72ull << 20;   // 256 rows up to a 256K context (65,538 blocks: 64 MiB)
+    const uint64_t rows = kBudget / ((uint64_t) std::max<int64_t>(max_blocks, 1) * sizeof(float));
+    return std::clamp<int64_t>((int64_t) (rows / 16 * 16), 16, 256);
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
@@ -2842,6 +2858,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    m.sel_batch = sel_batch_for(m.max_blocks);
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
@@ -3819,7 +3836,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, sel_batch_for(max_blocks), 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
