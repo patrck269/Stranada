@@ -146,6 +146,56 @@ Draft acceptance is 0.71–0.80 for every GGUF build. The `.strata` builds run o
 
 † `strata-q4-lite`'s prompt timer gives 5 to 185 tok/s across reps of the same 40-token prompt while the time to first token stays at 0.12–0.16 s, so no prompt figure is shown for those builds.
 
+### CommieRem (RTX 3090): DeepThought changes, effort and PLE table
+
+![CommieRem RTX 3090: L3 prefetch, device-planned PCIe share, thinking effort and the PLE table](docs/media/stranada-commierem-portback-2026-12-05.png)
+
+Method: CommieRem (RTX 3090 24 GB, 8-core X3D, 125.6 GiB RAM), Qwen4 UD-IQ4_XS as served (refusal projection, MTP depth 2 with the en draft vocabulary, batch-MTP). Each arm is a temporary server from a copy of the served config. Miata std and log16k (`bench_model.py`) ran interleaved A, B, A, B; a win must be ≥ 3% in both rounds. Every arm of a comparison has the same explicit `--expert-cache`, because the desktop's VRAM moved the auto size by up to 176 slots between loads (flagship 5,400, Trident 6,100, Fast 6,450, Flash-Next Q4 4,387).
+
+**`STRATA_L3_PF` (next-layer CPU L3 prefetch).** It is off by default on every Qwen4 tier (the old ≤ 13 GiB auto rule never fired on 24 GiB). Turning it on is slower:
+
+| Config | Miata off / on (2 rounds) | log16k decode off / on | Recall |
+|---|---|---|---|
+| Flagship 4 × 1M | 177.2, 177.4 / 163.9, 167.4 (−7.5%, −5.6%) | 179.3, 179.6 / 176.6, 172.7 | 3/3 |
+| Trident 3 × 256K | 186.1, 190.5 / 171.5, 169.1 (−7.8%, −11.2%) | 200.4, 211.9 / 196.9, 194.3 | 3/3 |
+| Fast 2 × 192K | 191.8, 190.5 / 183.2, 183.2 (−4.5%, −3.8%) | 209.0, 219.5 / 209.4, 209.2 | 3/3 |
+| Flash-Next Q4 (served with `=1`) | 53.4, 54.2 / 51.9, 52.4 (off +2.9%, +3.4%) | 53.8, 58.1 / 53.0, 55.0 | 3/3 |
+
+With 2 requests at once on the flagship, the total is 215.6 / 220.2 tok/s with the prefetch off and 208.2 / 205.3 with it on. On Flash-Next Q4, off is ahead in all four measures but misses the 3% bar by 0.1 in Miata round 1, so its served `STRATA_L3_PF=1` is unchanged.
+
+**Device-planned PCIe share (`device-pcie-plan`, `f5f08b7df`).** `device_pcie_plan_parity` reports 0 of 3,000 differing on sm_86. It never runs in a served config: every one has `parallel` ≥ 2, and the engine logs `not used in this run (--batch)`. With 1 slot it also needs `STRATA_VERIFY_DEVICE_HITS=0`, one of sm_86's default speed switches, which already plans the VRAM hits on the device. Flagship config with 1 slot:
+
+| Arm | Miata r1 / r2 | log16k decode | Window ms (profile) | plan+bell / waitA / waitB / PCIe grp / waitCPU ms |
+|---|---|---|---|---|
+| default | **196.7 / 199.7** | **205.1 / 208.1** | **9.00** | 0.46 / 0.03 / 0.00 / 0.00 / 0.50 |
+| `DEVICE_HITS=0` | 190.2 (−3.3%) | 204.8 | 9.36 | 0.37 / 0.27 / 0.30 / 0.20 / 0.26 |
+| `DEVICE_PCIE=1`, 8 blocks | 183.9 / 183.6 (−6.5%, −8.1%) | 188.8 / 195.3 | 9.62 | 0.80 / 0.03 / 0.08 / 0.21 / 0.39 |
+| `DEVICE_PCIE=1`, 16 / 40 blocks | 184.6 / 184.2 | 192.9 / 195.6 | 9.62 (16) | 0.80 / 0.03 / 0.07 / 0.20 / 0.39 (16) |
+
+At ~97% VRAM hits there is no PCIe share left to plan (0.02 experts per layer-window), so the plan kernel only adds time. A 1-slot Flash-Next Q4 screen was flat on Miata (57.2 → 57.1) and +5.3% on log16k.
+
+**Thinking effort.** `reasoning_effort: "xhigh"` reaches the template as `Reasoning effort is set to xhigh.` (one more prompt token than `high`). Intel bench, flagship:
+
+| Set | `high` | `xhigh` | Reasoning tokens / item, high → xhigh | Seconds / item |
+|---|---|---|---|---|
+| hard 30 (greedy) | 28/30 | 30/30 | 1,310 → 1,747 | 8.4 → 10.5 |
+| basic 60 (greedy) | 60/60 | 60/60 | 297 → 337 | 2.9 → 3.1 |
+| 8 hardest × 3, server sampling | 24/24 | 23/24 | 2,814 → 3,677 | 16.8 → 21.0 |
+
+The greedy gap does not hold under sampling, so `high` stays the default.
+
+**Q8_0 PLE table** (Unsloth `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` through `--ple-gguf`, no re-stamping needed):
+
+| | IQ4_NL (served) | Q8_0, `--ple-io direct` | Q8_0, `--ple-io ram` |
+|---|---|---|---|
+| Miata r1 / r2 | 184.5 / 182.2 | 185.3 / 181.4 | 184.6 |
+| log16k decode / prompt | 188.4, 184.9 / 3,390 | 185.1, 177.8 / 3,402 | 185.6 / 3,477 |
+| Hard set at `high`, works check | 28/30, 5/5 | 29/30, 5/5 | – |
+| Free RAM loaded | 21.4 GiB | 21.1 GiB | 2.6 GiB (the page file grew) |
+| KL vs the Q8_0 table: mean / same top-1 / greedy answers identical | 0.0243 / 97.2% / 4 of 36 | reference | – |
+
+A same-table control (200 fewer expert slots) measures 0.0224 / 97.6% / 36 of 36, which is the method's floor. The Q8_0 table changes many short answers, but there is no measured quality gain, and it costs 10.2 GB more disk. The IQ4_NL table stays.
+
 ---
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
