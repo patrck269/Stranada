@@ -49,6 +49,25 @@ class DriftedEnvelope(unittest.TestCase):
                     self.assertEqual(text(evs), "")
                     self.assertEqual(p.unread, 0)
 
+    def test_the_function_tag_dropped_after_the_wrapper_is_still_the_call(self):
+        # Qwen4-35B-A3B after an empty thinking block: `<tool_call>=read>` (one token `=read` for `\n<function=read>`)
+        for raw in ("<tool_call>=shell>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>", body("=shell>", "cmd", "ls"),
+                    "<tool_call>= shell >\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>"):
+            for width in (0, 1, 2, 3, 7):
+                with self.subTest(raw=raw, width=width):
+                    evs, p = run(raw, width, tools=TOOLS)
+                    self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+                    self.assertEqual(text(evs), "")
+                    self.assertEqual(p.unread, 0)
+
+    def test_the_function_tag_dropped_for_an_undeclared_name_stays_text(self):
+        for raw in ("<tool_call>=missing>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>", "x <tool_call>=5 is a tag"):
+            for width in (0, 1, 4):
+                with self.subTest(raw=raw, width=width):
+                    evs, p = run(raw, width, tools=TOOLS)
+                    self.assertEqual(calls(evs), [])
+                    self.assertEqual(text(evs), raw)
+
     def test_the_template_form_is_unchanged(self):
         evs, p = run(body("<function=functions.exec>"), 0, tools=TOOLS)
         self.assertEqual(calls(evs), [("functions.exec", {"input": "1+1"})])

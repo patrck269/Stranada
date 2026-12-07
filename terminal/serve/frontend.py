@@ -1032,8 +1032,10 @@ PARAM_END = "</parameter>"
 FUNC_START = "<function="
 FUNC_END = "</function>"
 # #3441: the opener a model writes when it drifts by a token inside the envelope the template documents:
-# `<=NAME>` (the word `function` dropped), `<function:NAME>`, `<function =NAME>`, or the bare `<NAME>`
-_LOOSE_OPEN = re.compile(r"<\s*(?:function\s*[=:]\s*|=\s*)?([A-Za-z0-9_.\-]+)\s*>")
+# `<=NAME>` (the word `function` dropped), `<function:NAME>`, `<function =NAME>`, or the bare `<NAME>`; also `=NAME>`
+# with the `<function` dropped too (Qwen4-35B-A3B after an empty thinking block: `</think><tool_call>=read>`, its one
+# token `=read` where the template has `\n<function=read>`)
+_LOOSE_OPEN = re.compile(r"(?:<\s*(?:function\s*[=:]\s*|=\s*)?|=\s*)([A-Za-z0-9_.\-]+)\s*>")
 # A live Pi turn omitted only the opening angle bracket: `function=write>`.
 # Recovery accepts it only immediately inside an explicit wrapper and only for
 # a declared tool; the ordinary content path never scans for this spelling.
@@ -1066,7 +1068,7 @@ def invoke_to_template(raw: str) -> str:
     return body[:len(body) - len("</invoke>")] + FUNC_END if body.endswith("</invoke>") else body
 
 
-_LOOSE_PART = re.compile(r"<\s*(?:function[ \t]*[=:]?\s*|=\s*)?[A-Za-z0-9_.\-]*\s*$")
+_LOOSE_PART = re.compile(r"(?:<\s*(?:function[ \t]*[=:]?\s*|=\s*)?|=\s*)[A-Za-z0-9_.\-]*\s*$")
 
 
 # a quoted call's opener in a value: `<function=NAME>` and its first parameter or close; a bare FUNC_START is text
@@ -1968,11 +1970,11 @@ class OutputParser:
         if m:
             name = m.group(1)
             return (name, m.end()) if self._callable(name) else None
-        if ">" in after or "\n" in after or not after.startswith("<"):
+        if ">" in after or "\n" in after or not after.startswith(("<", "=")):
             return None
         if _LOOSE_PART.match(after):
-            bare = after[1:].strip().lstrip("=").strip()
-            if after[1:].lstrip().startswith(("=", "function")):
+            bare = after.lstrip("<").strip().lstrip("=").strip()
+            if after.startswith("<") and after[1:].lstrip().startswith(("=", "function")):
                 return "wait"
             if any(k.startswith(bare) for k in list(self.schemas) + list(self.aliases) if isinstance(k, str)):
                 return "wait"
