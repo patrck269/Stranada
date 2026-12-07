@@ -11,6 +11,12 @@
   36
  ],
  "flags": "--control-vector-scaled <this file>:1.0 --control-vector-layer-range 4 36 --cvec-mode project --cvec-dir per-layer",
+ "served": {
+  "layer_range": [8, 28],
+  "flags": "--control-vector-scaled <this file>:1.0 --control-vector-layer-range 8 28 --cvec-mode project --cvec-dir per-layer",
+  "why": "4..36 (the range the eval below used) dropped or broke tool calls: 'read notes.txt and run ls with bash, both at once' with 2 tools declared came back with both calls 41/60 (8 one call, 11 broken markup) against 59/60 at 8..28; with 8 tools declared 37/40 against 40/40. Refusals barely move: 1/50 harmful_test refused with thinking high at both ranges, 3/50 against 0-1/50 with thinking off; harmless 30/30 and coherence 16/16 answered.",
+  "date": "2026-12-06"
+ },
  "sha256": "cecf0152d8071b518a9df3616a75013d28387db9c9d3f82fdd31c6df56ac10ba",
  "fit": {
   "tool": "terminal/tools/refusal_fit.py",
