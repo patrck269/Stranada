@@ -270,6 +270,26 @@ int main() {
           !bg::slot_read_ahead_on("1", "1", "0") && bg::slot_read_ahead_on("1", "1", "1"),
           "slot read ahead: only with the slot read, the wide read and its own switch");
 
+    // STRATA_PARK_SKIP_SLOT_HELD: a slot stands in for the main session's conversation only when it holds it whole
+    {
+        const std::vector<int32_t> live{1, 2, 3}, same{1, 2, 3}, longer{1, 2, 3, 9, 9}, shorter{1, 2}, other{1, 2, 4, 5};
+        auto view = [](const std::vector<int32_t>& ids, bool active, bool cached) {
+            bg::SlotView v; v.ids = &ids; v.active = active; v.cached = cached; v.same_cvec = true; return v;
+        };
+        check(bg::slot_stands_for(view(same, false, true), live) && bg::slot_stands_for(view(longer, false, true), live),
+              "park skip: an idle slot with the conversation or its reply stands in");
+        check(bg::slot_stands_for(view(longer, true, false), live), "park skip: a slot decoding its reply stands in");
+        check(!bg::slot_stands_for(view(shorter, false, true), live) && !bg::slot_stands_for(view(other, false, true), live),
+              "park skip: a shorter or different conversation does not");
+        check(!bg::slot_stands_for(view(same, false, false), live), "park skip: an empty (not cached, idle) slot does not");
+        bg::SlotView v = view(longer, false, true);
+        v.same_cvec = false; check(!bg::slot_stands_for(v, live), "park skip: not across a control-vector change");
+        v = view(longer, false, true); v.img = true; check(!bg::slot_stands_for(v, live), "park skip: not with pictures");
+        v = view(longer, false, true); v.tainted = true; check(!bg::slot_stands_for(v, live), "park skip: not a tainted slot (#879)");
+        v = view(longer, false, true); v.partial = true; check(!bg::slot_stands_for(v, live), "park skip: not a half read (BYIELD)");
+        check(!bg::slot_stands_for(view(longer, false, true), std::vector<int32_t>{}), "park skip: nothing live, nothing to skip");
+    }
+
     std::printf("%s\n", g_fail == 0 ? "batch_groups_test: all passed" : "batch_groups_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }
