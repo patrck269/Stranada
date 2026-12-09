@@ -123,8 +123,13 @@ class Route(unittest.TestCase):
         self.assertNotIn("DeferredToolPlaceholder", self.tok.decode(self.engine.last_prompt))
 
     def test_without_tool_search_the_rule_holds(self):
-        b = self.post({"model": "m", "max_tokens": 512, "tools": [SEARCH],
-                       "messages": [{"role": "user", "content": "search"}]})
+        """Without tool search the MCP name is undeclared: in "undeclared_tool_calls": "text" it stays text with the marker."""
+        self.svc.undeclared_tool_calls = "text"
+        try:
+            b = self.post({"model": "m", "max_tokens": 512, "tools": [SEARCH],
+                           "messages": [{"role": "user", "content": "search"}]})
+        finally:
+            self.svc.undeclared_tool_calls = "call"
         self.assertEqual(b["stop_reason"], "end_turn")
         self.assertEqual(b.get("strata_rejected_tool_calls"), [{"name": MCP, "reason": "undeclared"}])
 

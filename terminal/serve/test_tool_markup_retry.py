@@ -172,6 +172,9 @@ class ServerRetry(unittest.TestCase):
         self.engine = Scripted(self.tok, texts)
         with mock.patch.dict(os.environ, env or {}):
             self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        # an undeclared name is written again only when its call would stay text; the default "undeclared_tool_calls": "call"
+        # hands it to the client instead (test_server's ForcedToolChoice)
+        self.svc.undeclared_tool_calls = "text"
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.addCleanup(self.httpd.server_close)

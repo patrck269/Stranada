@@ -942,12 +942,13 @@ def _component_exe(reference: str, cfg: dict) -> str:
 
 
 def undeclared_tool_calls_setting(cfg: dict) -> str:
-    """#4622: the config's "undeclared_tool_calls": "text" (the default, when the config does not name it) keeps a well-formed call of a tool the request
-    did not declare as the text the model wrote, with strata_rejected_tool_calls beside it; "call" returns it as a tool call, for a client that has
-    its own policy for unknown names (it answers the model with the tool names it has).  Anything else stops the start."""
+    """#4622: the config's "undeclared_tool_calls": "call" (the default, when the config does not name it) returns a well-formed call of a tool the
+    request did not declare as a tool call, so the client can answer the model with the tool names it has (an agent client says "not found" and
+    the model tries again); "text" keeps it as the text the model wrote, with strata_rejected_tool_calls beside it, which ends an agent's turn on
+    the markup.  Anything else stops the start."""
     mode = cfg.get("undeclared_tool_calls")
     if mode is None:                                  # the environment names it too (STRATA_UNDECLARED_TOOL_CALLS); the config wins
-        mode = os.environ.get("STRATA_UNDECLARED_TOOL_CALLS") or "text"
+        mode = os.environ.get("STRATA_UNDECLARED_TOOL_CALLS") or "call"
     if mode not in ("text", "call"):
         raise SystemExit(f"[strata] config \"undeclared_tool_calls\" must be \"text\" or \"call\", not {mode!r}")
     return mode

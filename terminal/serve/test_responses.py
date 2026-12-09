@@ -757,8 +757,10 @@ class ToolRoundTrip(Server):
             code, r = self.post({"model": "m", "input": "go", "tools": tools, "stream": stream})
             self.assertEqual(code, 200, r)
             output = r[-1]["response"]["output"] if stream else r["output"]
-            # not an alias of either: with tools declared (the 0.2.2 rule, #3075) a call for an undeclared name stays text
-            self.assertFalse([item for item in output if item.get("type") == "function_call"], output)
+            # not an alias of either: with tools declared (the 0.2.2 rule, #3075) a call for an undeclared name is no call of a
+            # declared tool; the default "undeclared_tool_calls": "call" hands it to the client under the name the model wrote
+            calls = [(item.get("namespace"), item["name"]) for item in output if item.get("type") == "function_call"]
+            self.assertEqual(calls, [(None, "a__b__c")], output)
             self.assertIn("a__b__c", json.dumps(output))
 
         # A declared exact name wins over alias spellings and keeps its string schema.
@@ -1021,7 +1023,8 @@ class ForcedToolChoice(Server):
                 self.assertEqual(r["status"], "completed")
                 self.assertEqual([(o["type"], o["status"], o.get("arguments")) for o in r["output"]],
                                  [("function_call", "incomplete", "{")])
-        self.engine.first_name = "nosuch"            # "required": a name that is no tool is text, which a format refuses
+        self.svc.undeclared_tool_calls = "text"      # "required": a name that is no tool is text, which a format refuses
+        self.engine.first_name = "nosuch"
         r = self.final(self.request(tool_choice="required", **self.NO_THINKING))
         self.assertEqual([o["type"] for o in r["output"]], ["message"])
         code, r = self.post(self.request(tool_choice="required", **fmt, **self.NO_THINKING))
@@ -1031,6 +1034,7 @@ class ForcedToolChoice(Server):
         self.assertEqual([o["type"] for o in r["output"]], ["reasoning"])
 
     def test_a_name_the_request_never_offered_stays_text(self):
+        self.svc.undeclared_tool_calls = "text"
         self.engine.first_name = "nosuch"
         r = self.final(self.request(tool_choice="required", **self.NO_THINKING))
         self.assertEqual([o["type"] for o in r["output"]], ["message"])
