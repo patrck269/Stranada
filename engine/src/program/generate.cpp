@@ -585,6 +585,21 @@ bool slot_ckpt_move_env() {
     }();
     return on;
 }
+// STRATA_PARK_SKIP_SLOT_HELD=1 (read once; off by default): when the request path moves the main session to another
+// conversation, the one it held is not parked if a batch slot holds it (or a continuation of it: the slot decoding its
+// reply, or idle with the reply in its K/V).  The slot is the newer copy, and every path that overwrites an idle
+// slot parks it first (park_slot: an admission, a BYIELD, a co-read), as FLUSH does before a stop, so the
+// conversation still reaches the cache and the SSD tier - when it leaves the slot instead of at every switch.  On a
+// --batch 2 laptop serve where two conversations alternate, the park copied the whole context at ~17 us a token
+// (2.3 s at 145K) on every turn, with the other slot's decode stopped.  Single-stage serves only (a pipelined
+// group's pad row writes an idle slot's state without parking it).
+bool park_skip_slot_held_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_SKIP_SLOT_HELD");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
 // STRATA_SLOT_COPY_BATCHSYNC=1 (read once; off by default): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
 // its copies on each device's private copy stream and synchronizes every device once at the end, instead of waiting
 // for each of its ~116 copies.  A streamed K/V state's residency refresh waits for its copies through an event.  The
@@ -20621,9 +20636,31 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
-                       !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
-                std::printf("ERR %s\n", err.c_str());
-                return 1;
+                       !swapped_parked) {
+                // STRATA_PARK_SKIP_SLOT_HELD: a batch slot holds the live conversation (or a continuation): it is
+                // parked when it leaves that slot (park_slot) or at FLUSH, not here
+                int held_by = -1;
+                if (park_skip_slot_held_env() && stages.empty() && live_ok && !live.empty() && live_imgs.empty()
+#ifdef STRATA_WITH_LOOP
+                    && loop_key_cached == 0   // (a slot's park carries no loop key)
+#endif
+                ) {
+                    for (size_t b = 0; b < bs.size() && held_by < 0; ++b) {
+                        const BSlot& sl = bs[b];
+                        strata::program::batch_groups::SlotView v;
+                        v.active = sl.active; v.cached = sl.cached; v.img = sl.img; v.tainted = sl.tainted;
+                        v.partial = sl.partial; v.same_cvec = sl.cvec == cvec_cached; v.ids = &sl.ids;
+                        if (strata::program::batch_groups::slot_stands_for(v, live)) held_by = (int) b;
+                    }
+                }
+                if (held_by >= 0) {
+                    std::fprintf(stderr, "strata serve: conversation cache: %zu tokens not parked: slot %d holds them "
+                                         "(STRATA_PARK_SKIP_SLOT_HELD; parked when they leave the slot)\n",
+                                 live.size(), held_by);
+                } else if (!park_current(incoming ? incoming->bytes() : 0)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
             }
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)

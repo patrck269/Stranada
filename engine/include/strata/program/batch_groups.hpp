@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <vector>
 
 namespace strata::program::batch_groups {
 
@@ -46,6 +48,19 @@ inline bool slot_read_wide_on(const char* slot_read, const char* wide) { return 
 /// The read ahead (the next window of a read goes behind the one in flight) needs the wide read.
 inline bool slot_read_ahead_on(const char* slot_read, const char* wide, const char* ahead) {
     return slot_read_wide_on(slot_read, wide) && switch_on(ahead);
+}
+
+/// STRATA_PARK_SKIP_SLOT_HELD: may batch slot `s` stand in for the main session's conversation `live` instead of a park
+/// when the request path moves the main session to another one?  Yes when the slot holds those tokens or a
+/// continuation of them (decoding the reply, or idle with it), with the same control-vector setting, no pictures, not
+/// tainted by non-finite logits (#879) and not a half read (BYIELD).  An idle slot is parked before anything overwrites it.
+struct SlotView {
+    bool active = false, cached = false, img = false, tainted = false, partial = false, same_cvec = false;
+    const std::vector<int32_t>* ids = nullptr;
+};
+inline bool slot_stands_for(const SlotView& s, const std::vector<int32_t>& live) {
+    if (!(s.active || s.cached) || s.img || s.tainted || s.partial || !s.same_cvec || s.ids == nullptr || live.empty()) return false;
+    return s.ids->size() >= live.size() && std::equal(live.begin(), live.end(), s.ids->begin());
 }
 
 /// `auto`: the interval after a round that moved `swaps` experts of the `cap` a round may move (--adapt-swaps).  A
