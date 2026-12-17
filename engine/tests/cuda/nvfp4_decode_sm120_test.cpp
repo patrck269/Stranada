@@ -489,7 +489,8 @@ void run_grouped_pair_case(const char* label, int gu_type, int d_type, int n_emb
         den += (double) h0[i] * (double) h0[i];
     }
     const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
-    const bool ok = nonfinite == 0 && den > 0.0 && std::isfinite(rel) && rel < 1e-5;
+    const bool exact_qwen = gu_type == 40 && d_type == 40 && n_embd == 2048 && n_ff == 512;
+    const bool ok = nonfinite == 0 && den > 0.0 && std::isfinite(rel) && rel < 1e-5 && (!exact_qwen || bit_diff == 0);
     if (!bench) {
         std::printf("  %-24s G=%2d E/G=%d shift=%zu had=%d: rel=%.2e bitdiff=%zu nonfin=%zu %s\n",
                     label, n_groups, epg, blob_shift, had_block, rel, bit_diff, nonfinite, ok ? "OK" : "FAIL");
@@ -567,6 +568,9 @@ int main(int argc, char** argv) {
     run_grouped_pair_case("NVFP4/NVFP4 ff640", 40, 40, 2560, 640, 24, 2, 0, 0, 0.003f, 0.003f, 0.003f, bench);
     run_grouped_pair_case("NVFP4/NVFP4 q4_lite", 40, 40, 2048, 512, 24, 2, 0, 0, 0.003f, 0.003f, 0.003f, bench);
     run_grouped_pair_case("NVFP4 q4_lite sh=2", 40, 40, 2048, 512, 16, 2, 2, 0, 0.003f, 0.003f, 0.003f, false);
+    // The 512-wide NVFP4 paths and their opt-outs must preserve every output bit.
+    for (int n : {1, 2, 3, 4, 5, 8, 9, 16})
+        run_grouped_pair_case("NVFP4 2048/512", 40, 40, 2048, 512, 2, n, 0, 0, 0.003f, 0.003f, 0.003f, bench);
 
     std::printf("nvfp4_decode_sm120_test: ok\n");
     return 0;
