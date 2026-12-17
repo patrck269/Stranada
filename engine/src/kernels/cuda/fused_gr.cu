@@ -2199,6 +2199,18 @@ __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return *(const u
 __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return __ldg(reinterpret_cast<const uint16_t*>(p)); }
 #endif
 __device__ __forceinline__ uint32_t q8_smem_ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+
+// Locked FP32 sum-of-squares contraction order (upstream 8f9a4a315 + 1066512be): NVVM of CUDA 13.2 / 13.3 flips gr_down_q8_fast_kernel's
+// <T=1, RPW=1, PFS> instantiation by 1 ULP against the T=2..8 ones, so the serial read diverges from every window width. Older toolkits and HIP
+// keep the released order, unchanged (the lock would change their greedy output instead).
+__device__ __forceinline__ float gr_ssp4_locked(float4 r) {
+    return fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.x, r.x, __fmul_rn(r.y, r.y))));
+}
+#if defined(__CUDACC_VER_MAJOR__) && !defined(__HIPCC__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+#define STRATA_GR_FAST_SSP_LOCKED 1
+#else
+#define STRATA_GR_FAST_SSP_LOCKED 0
+#endif
 __device__ __forceinline__ float q8_half(uint32_t h) { return __half2float(__ushort_as_half((unsigned short) h)); }
 __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
     return make_float4(d * (float) (int8_t) (q & 255u), d * (float) (int8_t) ((q >> 8) & 255u),
@@ -2604,7 +2616,11 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
-                ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#if STRATA_GR_FAST_SSP_LOCKED
+                ssp[k] = gr_ssp4_locked(r);   // runs once per thread (Q8_KC / 4 <= THREADS), so = equals the released += from 0
+#else
+                ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // CUDA <= 13.1 / HIP: the released order
+#endif
                 *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
         }
@@ -2622,7 +2638,11 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#if STRATA_GR_FAST_SSP_LOCKED
+            ssp[k] += gr_ssp4_locked(r);
+#else
+            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // CUDA <= 13.1 / HIP: the released order
+#endif
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }

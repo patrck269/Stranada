@@ -1646,7 +1646,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
             }
             __syncthreads();
 
-            if ((v0 || v1) && (n0 + tok_base < T)) {
+            if ((m0 + wm * 16 < N) && (n0 + tok_base < T)) {   // warp-uniform row-tile check (upstream 44ec2414d): a partial tail warp must not diverge across mma.sync.aligned (sm_86 hang)
                 eval_kchunk_tc<GTYPE, NTILES_W>(w0, w1, v0, v1, nb_here, k_blk0, my_xq, my_dx, my_xs, g, tig, acc, s_grid);
             }
             __syncthreads();
