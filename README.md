@@ -60,10 +60,10 @@ The fork moved from upstream v0.2.28 (engine 0.1.75.2) to v0.2.33 (engine 0.1.83
 | Same profile on the Swift fine-tune | −1.7% / −1.3% | +13.1% / −2.6% | — | — | no |
 | Upstream fixes on 0.1.75.2 | −0.1% / +1.0% | +1.9% / +0.4% | +1.4% / +1.3% | byte-identical | yes (bug fixes) |
 | Full v0.2.33 merge, against the fixes build | −0.9% / +1.7% | **+4.9% / +4.6%** | +0.5% / +0.5% | byte-identical | yes |
-| `STRATA_RTX30_Q4_EXACT=1` on the merge | +2.4% / +3.1% | +8.8% / +2.5% | +2.1% / +2.2% | — | no: under 3% in one round |
+| `STRATA_RTX30_Q4_EXACT=1` on the merge | +2.4% / +3.1% | +8.8% / +2.5% | +2.1% / +2.2% | — | yes, in every Qwen4 config's env (owner's call 2026-12-17: faster in all six figures, though under 3% in one round) |
 | Qwen4 DFlash2 (RadixArk pack, `--spec 6`) instead of MTP on the merge | −11.7% / −11.8% | −11.3% / −12.8% | — | — | no: acceptance rose to 0.75, but each window costs more |
 
-Needle recall in the log16k test was 3 of 3 in every run. Upstream turns `STRATA_RTX30_Q4_EXACT` on by itself only for an engine installed through the app, so a self-built engine leaves it off. Upstream's Windows memory guard now applies to the GGUF builds: the engine keeps a fifth of RAM free, at most 8 GiB, unless the config sets `STRATA_RAM_KEEP_GIB` or `"memory_guard": false`. With `STRATA_IDX_Q8=1`, the merge bypasses upstream's new QSA scorers and uses the older scorer. Q8 is unmeasured on the merge.
+Needle recall in the log16k test was 3 of 3 in every run. Upstream turns `STRATA_RTX30_Q4_EXACT` on by itself only for an engine installed through the app, so a self-built engine needs it in the config's `env`; the engine log then says `STRATA_RTX30_Q4 serving policy active ... (mode=exact ...)`. Upstream's Windows memory guard now applies to the GGUF builds: the engine keeps a fifth of RAM free, at most 8 GiB, unless the config sets `STRATA_RAM_KEEP_GIB` or `"memory_guard": false`. With `STRATA_IDX_Q8=1`, the merge bypasses upstream's new QSA scorers and uses the older scorer. Q8 is unmeasured on the merge.
 
 ### Qwen4-35B-A3B with refusals removed
 
