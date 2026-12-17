@@ -121,7 +121,8 @@ class Rows(unittest.TestCase):
         self.assertEqual((bf16[1], bf16[2]), (40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"))
 
     def test_names_do_not_clash_with_an_existing_install(self):
-        names = [F.gguf_trunk_view(b) for b in F.GGUF_BUILDS]
+        # a build that names another build's trunk (the fork's NVFP4: "trunk_of": "UD-IQ4_XS") shares that build's files by design
+        names = [F.gguf_trunk_view(b) for b in F.GGUF_BUILDS if "trunk_of" not in F.GGUF_QUANTS[b]]
         self.assertEqual(len(set(names)), len(names))
         self.assertEqual([F.gguf_pack_name(b) for b in UD], ["pack-" + b for b in UD])           # unchanged
         self.assertEqual(F.gguf_trunk_view("UD-Q4_K_XL"), "trunk40.gguf")
@@ -134,8 +135,9 @@ class Rows(unittest.TestCase):
 
     def test_a_build_is_found_by_its_file_name(self):
         for b in F.GGUF_BUILDS:
-            self.assertEqual(F.build_of_gguf_file("/x/" + F.GGUF_QUANTS[b]["shard1"][0]), b)
-            self.assertEqual(F.build_of_gguf_file("C:\\models\\" + F.gguf_trunk_view(b)), b)
+            own = F.GGUF_QUANTS[b].get("trunk_of", b)          # NVFP4's files are UD-IQ4_XS's, so they name UD-IQ4_XS
+            self.assertEqual(F.build_of_gguf_file("/x/" + F.GGUF_QUANTS[b]["shard1"][0]), own)
+            self.assertEqual(F.build_of_gguf_file("C:\\models\\" + F.gguf_trunk_view(b)), own)
         self.assertIsNone(F.build_of_gguf_file("/x/Qwen4-35B-A3B-ngram-Q8_0.gguf"))
 
     def test_every_default_stays(self):
@@ -148,7 +150,7 @@ class Rows(unittest.TestCase):
         self.assertEqual(qwen4_fit.gguf_mtp_fetch_bytes("UD-Q4_K_XL"), 1_717_000_000)
         for b in UD:
             self.assertEqual(F.gguf_source(b), (F.GGUF_REPO, F.GGUF_REVISION))
-            self.assertEqual(F.gguf_remote(b)["shard1"], b + "/" + F.GGUF_QUANTS[b]["shard1"][0])
+            self.assertEqual(F.gguf_remote(b)["shard1"], F.GGUF_QUANTS[b].get("trunk_of", b) + "/" + F.GGUF_QUANTS[b]["shard1"][0])
             self.assertTrue(setup.qwen4_gguf_on_modelscope(b))
 
 
