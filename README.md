@@ -50,6 +50,21 @@ This fork keeps patches a home server (an RTX 3090 Windows PC) needed that upstr
 | `cvec_parity` sized from the compiled model shape | The test was hard-coded to Flash-Next's shape and failed on Qwen4 (`q4_lite`) builds | fork only |
 | Engine children start with no console window on Windows | — | merged upstream; nothing left in the fork |
 
+### Upstream v0.2.33 merge on the RTX 3090 (2026-12-17)
+
+The fork moved from upstream v0.2.28 (engine 0.1.75.2) to v0.2.33 (engine 0.1.83) in two steps. First, a few upstream fixes were applied on their own: a STOP that came right after a request was lost (#8275); the engine crashed when a conversation it was borrowing a prefix from had been dropped (#7648); a possible sm_86 hang in the int8 prefill kernel; empty answers when `</think>` sat right after a code fence; and the faster int8 prompt attention from #9160. Then came the full merge. Both steps were measured on Qwen4 UD-IQ4_XS, 8 slots, with 2 interleaved A/B rounds of the Miata prompt and a 16K log prompt:
+
+| Change | Miata decode | log16k decode | log16k prompt | Greedy output (1 slot, `--deterministic`) | Kept |
+|---|---|---|---|---|---|
+| Calibrated expert profile (upstream's `terminal/data/qwen4_strp_ranks.bin` instead of the uniform one) | −1.3% / +1.4% | **+5.7% / +3.6%** | −0.3% / −0.4% | — | yes (Flagship, Trident, Fast) |
+| Same profile on the Swift fine-tune | −1.7% / −1.3% | +13.1% / −2.6% | — | — | no |
+| Upstream fixes on 0.1.75.2 | −0.1% / +1.0% | +1.9% / +0.4% | +1.4% / +1.3% | byte-identical | yes (bug fixes) |
+| Full v0.2.33 merge, against the fixes build | −0.9% / +1.7% | **+4.9% / +4.6%** | +0.5% / +0.5% | byte-identical | yes |
+| `STRATA_RTX30_Q4_EXACT=1` on the merge | +2.4% / +3.1% | +8.8% / +2.5% | +2.1% / +2.2% | — | no: under 3% in one round |
+| Qwen4 DFlash2 (RadixArk pack, `--spec 6`) instead of MTP on the merge | −11.7% / −11.8% | −11.3% / −12.8% | — | — | no: acceptance rose to 0.75, but each window costs more |
+
+Needle recall in the log16k test was 3 of 3 in every run. Upstream turns `STRATA_RTX30_Q4_EXACT` on by itself only for an engine installed through the app, so a self-built engine leaves it off. Upstream's Windows memory guard now applies to the GGUF builds: the engine keeps a fifth of RAM free, at most 8 GiB, unless the config sets `STRATA_RAM_KEEP_GIB` or `"memory_guard": false`. With `STRATA_IDX_Q8=1`, the merge bypasses upstream's new QSA scorers and uses the older scorer. Q8 is unmeasured on the merge.
+
 ### Qwen4-35B-A3B with refusals removed
 
 With `experimental_speed_projection` on, the engine projects one refusal direction per layer out of the residual stream, on layers 4–36 of 40. The model weights are unchanged. A request can turn it off with `"experimental_speed_projection": false` and get the stock model back, token for token.
