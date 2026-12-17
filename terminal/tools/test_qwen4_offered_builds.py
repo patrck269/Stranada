@@ -24,6 +24,8 @@ REPO = HERE.parents[1]
 BACKENDS = ("cuda", "hip", "metal", "sycl")
 #: the GGUF builds that can be offered: ISTA-DASLab's kquants (KQ_BUILDS) are never offered while their repo is not public (qwen4_family.KQ_PUBLIC; test_qwen4_kquants.py covers them)
 OFFERED_GGUF = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS or F.KQ_PUBLIC)
+#: the app's catalog rows on the test PCs below: the fork's NVFP4 build is listed on a Blackwell card only, and none of them is one
+CATALOG_GGUF = tuple(g for g in OFFERED_GGUF if g != F.NVFP4_BUILD)
 # the packaging scripts that make each backend's package of the shape component: a script builds the standalone host when it names the strata-q4-lite target or its project
 BUILDS_HOST = re.compile(r"(--target[\s\",']+strata-q4-lite|q4lite_bin|-S\s+engine/src/q4lite|\"-S\",\s*str\([^)]*q4lite)")
 SCRIPTS = {"cuda": ("build_cuda_linux.sh", "build_cuda_windows.py", "build_cuda_linux_aarch64.sh"), "hip": ("build_hip_linux.sh",), "sycl": ("build_sycl_linux.sh", "build_sycl_windows.py")}
@@ -131,9 +133,9 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 if name == "intel":
-                    self.assertEqual(models, list(OFFERED_GGUF) + list(F.BUILDS), "the GGUF builds, UD-Q4_K_XL first, then the tiers (they run on `strata` here too: one engine, owner 2026-12-14)")
+                    self.assertEqual(models, list(CATALOG_GGUF) + list(F.BUILDS), "the GGUF builds, UD-Q4_K_XL first, then the tiers (they run on `strata` here too: one engine, owner 2026-12-14)")
                 elif rows:
-                    want = list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS)]          # (a Mac lists none of ISTA-DASLab's GSQ-RCO builds but the kquants: the 0.1.81 Metal engine reads them)
+                    want = list(F.BUILDS) + [g for g in CATALOG_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS)]          # (a Mac lists none of ISTA-DASLab's GSQ-RCO builds but the kquants: the 0.1.81 Metal engine reads them)
                     self.assertEqual(models, want, name)
 
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
@@ -147,7 +149,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in CATALOG_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
 
 
 if __name__ == "__main__":
