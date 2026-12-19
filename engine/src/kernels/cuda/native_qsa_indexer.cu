@@ -174,7 +174,7 @@ template <bool TAB>
 __global__ void commit_groups_kernel(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
                                      QsaIndexerCommitGroups groups, float theta_scale, float freq_scale,
                                      float corr_low, float corr_high, float ext_factor, float mscale,
-                                     const int32_t* __restrict__ mtab, RopeTab rt) {
+                                     const int32_t* __restrict__ mtab, RopeTab rt, bool q8) {
     const int gi = (int) blockIdx.x;
     if (gi >= groups.ng) return;
     const auto& g = groups.group[gi];
@@ -185,7 +185,7 @@ __global__ void commit_groups_kernel(const float* __restrict__ raw, const float*
     }
     append_body<TAB>(raw + (std::size_t) g.first * D, g.pos, 1, g.ntok, 0, gamma, epsilon, tail,
                      g.buffers.dead, g.buffers.pooled, g.buffers.block_pos, g.max_cells, theta_scale,
-                     freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, q8);
 }
 
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
@@ -496,12 +496,13 @@ void native_qsa_indexer_commit_groups(const float* raw, const float* gamma, floa
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool q8 = qsa_idx_q8();
     if (rt.cos != nullptr)
         commit_groups_kernel<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, gamma, epsilon, groups, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt, q8);
     else
         commit_groups_kernel<false><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, gamma, epsilon, groups, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt, q8);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
