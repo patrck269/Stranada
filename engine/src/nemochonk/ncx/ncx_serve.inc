@@ -408,6 +408,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
+            if (S.cfg.use_mtp)
+                std::fprintf(stderr, "[ncx] DMTP-5: %llu/%llu accepted in %llu windows\n",
+                             (unsigned long long)S.st.accepted[2], (unsigned long long)S.st.drafted[2],
+                             (unsigned long long)S.st.used[2]);
             next = -1;
             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
         }
