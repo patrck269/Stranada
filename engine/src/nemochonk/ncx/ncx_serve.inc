@@ -3,7 +3,8 @@
 //
 // Protocol (same lines as strata-nemochonk --serve):
 //   out:  INFO ...            once, then  READY <max_ctx> stop
-//   in :  GEN <max_new> [temperature=F] [top_p=F] [min_p=F] [top_k=N] [seed=N] [prefill=1] <comma separated token ids>
+//   in :  GEN <max_new> [temperature=F] [top_p=F] [min_p=F] [top_k=N] [seed=N] [prefill=1] [cvec=0|1] <comma separated token ids>
+//         (cvec: the refusal projection of --control-vector-scaled for this request; absent = on. INFO says cvec=1 when one is loaded)
 //         STOP | QUIT
 //   out:  RESUME <n>          prompt tokens served from the cache (only when n > 0)
 //         PP <done> <total> <ms> <tok/s>
@@ -137,9 +138,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         q.cv.notify_all();
     });
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d cvec=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
+                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0, e.d_abl_dir ? 1 : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -154,6 +155,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
     };
     bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
+    bool live_abl = false;  // the refusal projection the live KV and the checkpoints were computed with
     auto add_ckpt = [&]() {
         if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
         for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
@@ -192,6 +194,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int top_k = 0;
         uint64_t seed = 42;
         bool prefill_only = false;
+        bool abl = e.d_abl_dir != nullptr;
         std::vector<std::string> image_paths;
         std::string tok, csv, predcsv;
         while (iss >> tok) {
@@ -204,6 +207,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             else if (k == "top_k") top_k = std::atoi(v.c_str());
             else if (k == "seed") seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10);
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
+            else if (k == "cvec") abl = e.d_abl_dir != nullptr && std::atoi(v.c_str()) != 0;
             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
         }
@@ -229,6 +233,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(seed);
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
+        if (abl != live_abl) {  // a prefix computed with the other setting is not this request's prefix
+            cks.clear();
+            live.clear();
+            live_abl = abl;
+        }
+        e.abl_on = abl;
 
         // ---- choose the checkpoint to resume from ----
         int reused = 0;

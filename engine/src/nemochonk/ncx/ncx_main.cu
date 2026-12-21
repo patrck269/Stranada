@@ -720,14 +720,94 @@ struct Engine {
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
+    // Refusal projection (--control-vector-scaled FILE[:SCALE]): one unit direction is projected out of every residual write (the mixer's and the
+    // FFN's output rows, before nc_wide_write) of every block. abl_on is the switch of the request being run (serve: cvec=0|1); off = no extra launch.
+    float* d_abl_dir = nullptr;
+    float abl_scale = 0.f;
+    bool abl_on = false;
+    void abl_project(bf16* y, int T) { if (abl_on) ncx::launch_project_out(y, d_abl_dir, T, H, abl_scale, st); }
+    // The file is a GGUF control vector: one F32 tensor `direction.<n>` of H values; `*.ablate.scale` (F32 metadata) is the strength when :SCALE is not given.
+    void load_projection(const std::string& spec) {
+        std::string file = spec;
+        double scale = 0.0;
+        const size_t colon = spec.rfind(':');
+        if (colon != std::string::npos && colon + 1 < spec.size()) {
+            char* endp = nullptr;
+            const double v = std::strtod(spec.c_str() + colon + 1, &endp);
+            if (endp != spec.c_str() + colon + 1 && *endp == 0) { scale = v; file = spec.substr(0, colon); }
+        }
+        auto fail = [&](const char* why) { std::fprintf(stderr, "[ncx] --control-vector-scaled %s: %s\n", file.c_str(), why); std::exit(2); };
+        std::vector<uint8_t> b;
+        {
+            std::ifstream f(file, std::ios::binary);
+            if (!f) fail("cannot open the file");
+            b.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        if (b.size() < 24 || std::memcmp(b.data(), "GGUF", 4) != 0) fail("not a GGUF file");
+        size_t o = 4;
+        auto need = [&](uint64_t n) { if (n > b.size() - o) fail("truncated file"); };
+        auto u32 = [&]() { uint32_t v; need(4); std::memcpy(&v, b.data() + o, 4); o += 4; return v; };
+        auto u64 = [&]() { uint64_t v; need(8); std::memcpy(&v, b.data() + o, 8); o += 8; return v; };
+        auto str = [&]() { const uint64_t n = u64(); need(n); std::string s((const char*)b.data() + o, (size_t)n); o += (size_t)n; return s; };
+        static const size_t tsz[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+        std::function<void(uint32_t)> skip = [&](uint32_t t) {
+            if (t == 8) { str(); return; }
+            if (t == 9) { const uint32_t et = u32(); const uint64_t n = u64(); for (uint64_t i = 0; i < n; ++i) skip(et); return; }
+            if (t > 12) fail("unknown metadata type");
+            need(tsz[t]);
+            o += tsz[t];
+        };
+        u32();  // version
+        const uint64_t nt = u64(), nk = u64();
+        uint32_t align = 32;
+        float file_scale = 0.f;
+        for (uint64_t i = 0; i < nk; ++i) {
+            const std::string key = str();
+            const uint32_t t = u32();
+            const bool is_scale = key.size() >= 13 && key.compare(key.size() - 13, 13, ".ablate.scale") == 0;
+            if (t == 6 && is_scale) { need(4); std::memcpy(&file_scale, b.data() + o, 4); o += 4; }
+            else if (t == 4 && key == "general.alignment") align = u32();
+            else skip(t);
+        }
+        uint64_t off = UINT64_MAX;
+        for (uint64_t i = 0; i < nt; ++i) {
+            const std::string name = str();
+            const uint32_t nd = u32();
+            uint64_t n = 1;
+            for (uint32_t k = 0; k < nd; ++k) n *= u64();
+            const uint32_t ty = u32();
+            const uint64_t to = u64();
+            if (off == UINT64_MAX && name.rfind("direction.", 0) == 0 && ty == 0 && n == (uint64_t)H) off = to;
+        }
+        if (off == UINT64_MAX || align == 0) fail("no F32 direction.<n> tensor of the model's hidden size (3072)");
+        o = (o + align - 1) / align * align;
+        need(off);
+        o += (size_t)off;
+        need((uint64_t)H * 4);
+        std::vector<float> d((size_t)H);
+        std::memcpy(d.data(), b.data() + o, (size_t)H * 4);
+        double nn = 0;
+        for (float v : d) nn += (double)v * v;
+        if (!(nn > 0) || !std::isfinite(nn)) fail("the direction is zero or not finite");
+        const double inv = 1.0 / std::sqrt(nn);
+        for (float& v : d) v = (float)(v * inv);
+        if (scale == 0.0) scale = file_scale != 0.f ? file_scale : 1.0;
+        d_abl_dir = dalloc<float>((size_t)H);
+        CK(cudaMemcpy(d_abl_dir, d.data(), (size_t)H * 4, cudaMemcpyHostToDevice));
+        abl_scale = (float)scale;
+        abl_on = true;
+        std::fprintf(stderr, "[ncx] refusal projection: %s, scale %.3f, out of every block's residual writes (a request's cvec=0 turns it off)\n", file.c_str(), scale);
+    }
     void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
-        if (!w.bf && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
+        if (!abl_on && !w.bf && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
             ncx::launch_gemv_q8f_write(w.q, w.sc, x, w.N, w.K, w.fwht, act, CLAMP, wr, st);
             return;
         }
         if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf);
+        abl_project(ybuf, T);
+        if (extra) abl_project(const_cast<bf16*>(extra), T);  // the routed branch's output: this layer's own buffer, read by this write only
         if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, false);
         else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, false);
     }
@@ -2274,6 +2354,8 @@ void Engine::forward(const int* ids, int T) {
             nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
             qlin_write(l.d_w2, d_dense_inter, T, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
         } else if (l.ffn == 2 && sh_early_done) {
+            abl_project(d_routed_out, T);
+            abl_project(d_shared_out, T);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
             hts(3);
         } else if (l.ffn == 2) {
@@ -2299,7 +2381,11 @@ void Engine::forward(const int* ids, int T) {
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
                 nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
             }
-            if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
+            if (late_write) {
+                abl_project(d_routed_out, T);
+                abl_project(d_shared_out, T);
+                nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
+            }
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
         hts(6);
@@ -2320,7 +2406,7 @@ void Engine::forward(const int* ids, int T) {
         if (graphs && L[(size_t)i].mixer != 2) {
             int j = i;
             while (j < nl && L[(size_t)j].mixer != 2) ++j;
-            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
+            const uint64_t key = (((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u)) | (abl_on ? (uint64_t)1 << 62 : 0);  // the projection's launches are part of the capture
             cudaGraphExec_t ge = nullptr;
             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
             if (!ge) {
@@ -2593,7 +2679,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, cvec_arg;
     bool info_kv = false;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -2611,6 +2697,7 @@ int main(int argc, char** argv) {
         else if (a == "--out") out = nx();
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--dmtp5") dmtp_path = nx();
+        else if (a == "--control-vector-scaled") cvec_arg = nx();
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
@@ -2696,6 +2783,7 @@ int main(int argc, char** argv) {
     if (!dmtp_path.empty()) e.mtp_gib_plan = 1.25;
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+    if (!cvec_arg.empty()) e.load_projection(cvec_arg);
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
         const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());

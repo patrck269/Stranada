@@ -89,6 +89,8 @@ void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y
 #endif
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
+// Refusal projection (--control-vector-scaled): y[t] <- y[t] - scale * (y[t] . dir) * dir on T bf16 rows of N values (dir: unit vector [N])
+void launch_project_out(__nv_bfloat16* y, const float* dir, int T, int N, float scale, cudaStream_t st);
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
                            cudaStream_t st);

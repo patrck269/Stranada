@@ -1139,5 +1139,24 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
     k_topk_det<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
 
+// Refusal projection: one block per row; the dot product is summed per warp, then over the 8 warps, so a row's result does not depend on T.
+__global__ void k_project_out(__nv_bfloat16* __restrict__ y, const float* __restrict__ dir, int N, float scale) {
+    __shared__ float s_part[8];
+    __nv_bfloat16* row = y + (size_t)blockIdx.x * N;
+    const int tid = threadIdx.x;
+    float acc = 0.f;
+    for (int j = tid; j < N; j += 256) acc += __bfloat162float(row[j]) * dir[j];
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) s_part[tid >> 5] = acc;
+    __syncthreads();
+    float d = 0.f;
+    for (int w = 0; w < 8; ++w) d += s_part[w];
+    const float k = scale * d;
+    for (int j = tid; j < N; j += 256) row[j] = __float2bfloat16_rn(__bfloat162float(row[j]) - k * dir[j]);
+}
+void launch_project_out(__nv_bfloat16* y, const float* dir, int T, int N, float scale, cudaStream_t st) {
+    k_project_out<<<T, 256, 0, st>>>(y, dir, N, scale);
+}
+
 // Section 5 helper: decode n elements of a [1, n] row into floats (and the fwht'ed x dot) - used by ncx s5check
 }  // namespace ncx
