@@ -232,6 +232,22 @@ if(_nc_target_cuda_archs)
   set_target_properties(ncx PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
 
+if(_nc_standalone OR STRATA_BUILD_TESTS)
+  add_executable(ncx_sampling_test ncx/ncx_sampling_test.cpp)
+  add_test(NAME ncx_sampling_cpu COMMAND ncx_sampling_test)
+  if(NOT NEMOCHONK_HIP)
+    # Run explicitly when a CUDA device is available.
+    add_executable(ncx_sampling_cuda_test EXCLUDE_FROM_ALL ncx/ncx_sampling_cuda_test.cu)
+    target_link_libraries(ncx_sampling_cuda_test PRIVATE CUDA::cudart)
+    if(_nc_target_cuda_archs)
+      set_target_properties(ncx_sampling_cuda_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+    endif()
+    if(MSVC)
+      set_target_properties(ncx_sampling_cuda_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+    endif()
+  endif()
+endif()
+
 # ---- ncx_vision: Pixtral vision encoder of the NemoChonk Vision pack (GPU via cuBLAS, CPU via AVX2 threads) ----
 add_library(ncx_vision STATIC ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
 target_include_directories(ncx_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${_engine_root}/third_party/stb)

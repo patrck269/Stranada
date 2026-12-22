@@ -63,7 +63,8 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
         CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
         off += ncx_ckpt_layer_bytes();
     }
-    if (e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
+    e.mtp.mpos = -1;
+    if (e.mtp.loaded && c.mtp_ok) {
         CK(cudaMemcpyAsync(e.mtp.h_prev, c.hprev.data(), (size_t)H * 2, cudaMemcpyHostToDevice, e.st));
         e.mtp.mpos = (int)c.toks.size() - 1;
     }
@@ -77,27 +78,9 @@ static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size
     return i;
 }
 
-// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
-static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    const int NC = 512;
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return lg[(size_t)a] > lg[(size_t)b]; });
-    int n = NC;
-    if (top_k > 0) n = std::min(n, top_k);
-    std::vector<double> p((size_t)n);
-    const double mx = lg[(size_t)idx[0]];
-    double sum = 0;
-    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((lg[(size_t)idx[(size_t)i]] - mx) / temp); sum += p[(size_t)i]; }
-    for (auto& v : p) v /= sum;
-    int keep = n;
-    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
-    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
-    double tot = 0;
-    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
-    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
-    return idx[0];
+static bool ncx_serve_opt_in(const char* name) {
+    const char* value = std::getenv(name);
+    return value && std::strcmp(value, "1") == 0;
 }
 
 static std::string ncx_pct_decode(const std::string& s) {
@@ -148,7 +131,21 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
     uint64_t clock = 0;
     e.reset();
-    std::vector<float> row(VOCAB);
+    std::vector<float> row;
+    std::vector<int> candidate_ids;
+#if !defined(STRATA_USE_HIP)
+    bool try_gpu_candidates = ncx_serve_opt_in("NCX_GPU_TOP512");
+    std::unique_ptr<ncx::sampling_cuda::Selector> gpu_candidates;
+#else
+    if (ncx_serve_opt_in("NCX_GPU_TOP512")) std::fprintf(stderr, "[ncx] GPU top-512 unavailable on HIP\n");
+#endif
+    const bool try_sample_spec = ncx_serve_opt_in("NCX_SPEC_SAMPLED");
+    const bool sample_spec = try_sample_spec && g_serve_spec && e.mtp.loaded && !(e.cpool && e.cpu_experts_on);
+    std::unique_ptr<Spec2> sampled_policy;
+    if (try_sample_spec)
+        std::fprintf(stderr, "[ncx] sampled DMTP-5 %s (verify=%d pack=%d cpu_experts=%d)\n",
+                     sample_spec ? "enabled for eligible text requests" : "unavailable",
+                     g_serve_spec, (int)e.mtp.loaded, (int)(e.cpool && e.cpu_experts_on));
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
             if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
@@ -302,6 +299,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             live.clear();
             cks.clear();
         }
+        if (!mtp_live) e.mtp.mpos = -1;
         live.insert(live.end(), ids.begin() + reused, ids.end());
         // ---- prefill ----
         const int n = (int)ids.size();
@@ -349,18 +347,54 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             continue;
         }
         // ---- decode ----
+        const ncx::SamplingParams sampling{temp, top_p, min_p, top_k};
+        const int n_candidates = sampling.count(VOCAB);
+#if !defined(STRATA_USE_HIP)
+        int gpu_draws = 0, gpu_ties = 0;
+#endif
         auto pick = [&]() -> int {
             if (temp <= 0.f) return e.argmax_row0();
-            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+            ncx::SampleWeights weights;
+#if !defined(STRATA_USE_HIP)
+            if (try_gpu_candidates && !gpu_candidates) {
+                gpu_candidates = std::make_unique<ncx::sampling_cuda::Selector>();
+                const cudaError_t rc = gpu_candidates->init(VOCAB, e.st);
+                if (rc == cudaErrorMemoryAllocation) {
+                    gpu_candidates.reset();
+                    cudaGetLastError();
+                    try_gpu_candidates = false;
+                    std::fprintf(stderr, "[ncx] GPU top-512 unavailable: scratch allocation failed; using CPU selection\n");
+                } else {
+                    CK(rc);
+                }
+            }
+            if (gpu_candidates) {
+                CK(gpu_candidates->select(e.d_logits, n_candidates));
+                const auto& c = gpu_candidates->result();
+                if (ncx::sample_candidates_unambiguous(c.logits, n_candidates, VOCAB, c.last)) {
+                    ++gpu_draws;
+                    ncx::sample_weights([&](int i) { return c.logits[i]; }, n_candidates, sampling, weights);
+                    return ncx::sample_draw(c.ids, weights, rng);
+                }
+                ++gpu_ties;
+            }
+#endif
+            row.resize(VOCAB);
+            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
+            ncx::sample_candidates_cpu(row.data(), VOCAB, candidate_ids);
+            ncx::sample_weights([&](int i) { return row[(size_t)candidate_ids[(size_t)i]]; }, n_candidates, sampling, weights);
+            return ncx::sample_draw(candidate_ids.data(), weights, rng);
         };
         int next = pick();
         int gen_cnt = 0;
         const char* finish = "length";
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
+        unsigned long long mtp_drafted = 0, mtp_accepted = 0;
+        // Speculative decode of greedy requests: drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
+        // Sampled requests draft only with DMTP-5 and only with NCX_SPEC_SAMPLED=1 (the second branch); NCX_GPU_TOP512=1 moves
+        // pick()'s top-512 selection to the GPU. Both are off by default and give the plain sampler's tokens for the same seed.
         if (temp <= 0.f && g_serve_spec) {
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
@@ -414,6 +448,45 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                              (unsigned long long)S.st.used[2]);
             next = -1;
             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
+        } else if (temp > 0.f && sample_spec && mtp_live && std::min(e.acfg.spec_max_t, e.Tmax) > 1) {
+            // The separate policy has no client-prediction or history source and cannot
+            // change the greedy lane's timing or acceptance estimates. Images and prefixes
+            // without corresponding DMTP cells use the ordinary sampler.
+            if (!sampled_policy) {
+                sampled_policy = std::make_unique<Spec2>(e);
+                sampled_policy->cfg.use_pred = sampled_policy->cfg.use_look = false;
+            }
+            Spec2& S = *sampled_policy;
+            S.begin(ids, next);
+            std::vector<int> emitted;
+            if (stop_req()) {
+                finish = "stopped";
+            } else {
+                std::printf("T %d\n", next);
+                std::fflush(stdout);
+                ++gen_cnt;
+                if (next == 2) finish = "stop";
+                while (gen_cnt < max_new && e.pos + 1 < e.max_ctx && next != 2) {
+                    if (stop_req()) { finish = "stopped"; break; }
+                    S.cfg.max_t = std::min({e.acfg.spec_max_t, e.Tmax, e.max_ctx - e.pos - 1});
+                    bool eos = false;
+                    const int made = spec2_cycle(S, next, max_new - gen_cnt, emitted, eos, pick, stop_req);
+                    live.push_back(next);  // this token was already emitted, even if the window was cancelled
+                    if (made == 0) { finish = "stopped"; break; }
+                    live.insert(live.end(), emitted.begin(), emitted.end() - 1);
+                    for (int t : emitted) std::printf("T %d\n", t);
+                    std::fflush(stdout);
+                    gen_cnt += made;
+                    next = emitted.back();
+                    if (eos) { finish = "stop"; break; }
+                }
+            }
+            mtp_accepted = S.st.accepted[2];
+            mtp_drafted = S.st.drafted[2];
+            std::fprintf(stderr, "[ncx] sampled DMTP-5 gen=%llu accepted=%llu drafted=%llu windows=%llu plain=%llu draft_ms=%.2f verify_ms=%.2f\n",
+                         (unsigned long long)gen_no, mtp_accepted, mtp_drafted, (unsigned long long)S.st.used[2],
+                         (unsigned long long)S.st.plain, 1e3 * S.st.t_draft, 1e3 * S.st.t_verify);
+            next = -1;
         }
         while (next >= 0 && gen_cnt < max_new) {
             if (stop_req()) { finish = "stopped"; break; }
@@ -431,8 +504,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
-                    (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
+        std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused,
+                    (unsigned long long)(e.tier.hits - h0), (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
+#if !defined(STRATA_USE_HIP)
+        if (gpu_draws || gpu_ties)
+            std::fprintf(stderr, "[ncx] GPU top-512 gen=%llu draws=%d cpu_fallback=%d\n", (unsigned long long)gen_no, gpu_draws, gpu_ties);
+#endif
         if (look_drafted || pred_drafted)
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
                          gen_cnt, tg_ms);

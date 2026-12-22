@@ -16,6 +16,10 @@
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
+#include "ncx_sampling.hpp"
+#if !defined(STRATA_USE_HIP)
+#include "ncx_sampling_cuda.cuh"
+#endif
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
@@ -31,6 +35,7 @@
 #include <condition_variable>
 #include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <cmath>
@@ -51,6 +56,7 @@
 #define NCX_MEGA_DEFAULT true
 #endif
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace strata::nemochonk;

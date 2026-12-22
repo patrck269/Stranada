@@ -5,6 +5,7 @@
 // (a row's bits do not depend on the other rows, see `ncx ident`), the target's greedy token after each row is exactly what a plain
 // step would have produced, so accepting the longest matching prefix plus the first mismatching target token (the "bonus") gives the
 // plain greedy output, whatever the drafts were. The drafts only decide how many tokens one window commits.
+// Sampled serve uses the same commit/rollback, drawing from the target only on the matching prefix.
 //
 // Draft sources (the first that pays for its cost wins, see Spec2::choose):
 //   PRED   the client's expected output (Mistral "predicted outputs"): a cursor into the predicted tokens that follows the generated
@@ -129,8 +130,10 @@ struct Spec2 {
     }
     // a request: the prompt tokens (for the history lookup) and the first committed token y0 (the argmax after the prompt)
     void begin(const std::vector<int>& prompt, int y0) {
-        H = prompt;
-        H.push_back(y0);
+        if (cfg.use_pred || cfg.use_look) {
+            H = prompt;
+            H.push_back(y0);
+        }
         gen_start = prompt.size();
         look = NgramLast();
         look.n = cfg.look_min;
@@ -282,7 +285,8 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
     p1_out = p1_max;
     const int d0 = m.ids32k[(size_t)a1];
     chain.assign(1, d0);
-    if (!(p1_max >= m.dcut && d0 != EOS && rem > 1)) return;
+    // Pass 2 embeds 33 tokens for the reranker and writes four temporary MTP cells.
+    if (!(p1_max >= m.dcut && d0 != EOS && rem > 1 && e.Tmax >= 33 && m.mpos + 4 <= e.max_ctx)) return;
     int d0x4[4] = {d0, d0, d0, d0};
     e.embed_rows(&d0, 1);
     nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, 1, H, EPS, e.st);
@@ -352,9 +356,12 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
     }
 }
 
-// One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
+// One cycle: y_cur (committed, not yet fed) -> emitted tokens (last = next y_cur). A cancelled sampled window emits nothing.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop) {
+template<class Pick = std::nullptr_t, class Cancel = std::nullptr_t>
+static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
+                       Pick pick = nullptr, Cancel cancel = nullptr) {
+    constexpr bool sampled = !std::is_same_v<Pick, std::nullptr_t>;
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
@@ -377,14 +384,15 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         chain = c.toks;
         src = c.src;
         bin = c.bin;
-    } else if (have_mtp && !calibrating && budget > 1) {
+    } else if (have_mtp && !calibrating && budget > 1 && (!sampled || S.cfg.max_t > 1)) {
         ++S.since_mtp;
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
             std::vector<int> ch;
             float p1 = 0;
             const double t0 = now_s();
-            mtp_chain(e, y_cur, budget, ch, p1);
+            const int draft_limit = sampled ? std::min(budget - 1, S.cfg.max_t - 1) : budget;
+            mtp_chain(e, y_cur, draft_limit, ch, p1);
             S.last_b1 = p1 < 0.25f ? 0 : (p1 < 0.45f ? 1 : (p1 < 0.65f ? 2 : (p1 < 0.85f ? 3 : 4)));
             const double dt = 1e3 * (now_s() - t0);
             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
@@ -413,26 +421,45 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     std::vector<int> vt((size_t)K + 1);
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
-    int am[8];
-    if (K == 0) {
-        e.forward(vt.data(), 1);
-        e.logits(0, 1);
-        am[0] = e.argmax_row0();
+    if (K > 0) e.record_hist = true;
+    e.forward(vt.data(), K + 1);
+    if (K > 0) e.record_hist = false;
+    int n_acc = 0, bonus = -1;
+    bool cancelled = false;
+    if constexpr (sampled) {
+        // Run the same single-row LM head as plain sampling, only for the rows we use.
+        // In particular, do not rely on the batched head's greedy parity for FP32 probabilities.
+        const auto match = ncx::sample_and_match(chain.data(), K, EOS, [&](int row) {
+            e.logits(row, 1);
+            return pick();
+        }, cancel);
+        n_acc = match.accepted;
+        bonus = match.next;
+        cancelled = match.cancelled;
     } else {
-        e.record_hist = true;
-        e.forward(vt.data(), K + 1);
-        e.record_hist = false;
         e.logits(0, K + 1);
-        e.argmax_rows(K + 1, am);
+        int am[8];
+        if (K == 0) am[0] = e.argmax_row0();
+        else e.argmax_rows(K + 1, am);
+        while (n_acc < K && am[n_acc] == chain[(size_t)n_acc] && am[n_acc] != EOS) ++n_acc;
+        bonus = am[n_acc];
     }
-    int n_acc = 0;
-    while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
-    // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
-    // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
-    for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
-    if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
+    // The input token was already emitted. Commit its state and the accepted prefix,
+    // never the bonus or EOS. Rejected attention cells are beyond the visible position
+    // on both decode and prefix restore; subsequent forwards overwrite before reading.
     if (K > 0) nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, e.st);
-    e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
+    e.pos = pos0 + n_acc + 1;
+    auto mtp_commit = [&] {
+        // Only the input token's DMTP cell was committed by the drafter. Catch up
+        // with accepted tokens and retain the last committed trunk hidden row.
+        if (!have_mtp) return;
+        if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc);
+        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+    };
+    if (cancelled) {
+        mtp_commit();
+        return 0;
+    }
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
     S.measured(K + 1, ms);
@@ -443,8 +470,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         if (chain[(size_t)j] == EOS) stop = true;
     }
     if (!stop && (int)emitted.size() < budget) {
-        emitted.push_back(am[n_acc]);
-        if (am[n_acc] == EOS) stop = true;
+        emitted.push_back(bonus);
+        if (bonus == EOS) stop = true;
     }
     // accounting + estimates
     S.st.emitted += emitted.size();
@@ -470,13 +497,11 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
         }
     }
-    // the next position: history, cursors, MTP catch-up
-    for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); }
-    if (S.pcur < 0) S.realign();
-    // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev
-    if (have_mtp) {
-        if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc);
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+    // Only committed tokens advance greedy prediction/history.
+    if (S.cfg.use_pred || S.cfg.use_look) {
+        for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); }
+        if (S.pcur < 0) S.realign();
     }
+    mtp_commit();
     return (int)emitted.size();
 }
