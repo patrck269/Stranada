@@ -57,7 +57,7 @@ static shared_ptr<const uint8_t> checked_map(const filesystem::path& dir,Pin f){
     HANDLE hFile=CreateFileW(path.wstring().c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     check(hFile!=INVALID_HANDLE_VALUE,"open "+path.string());
     LARGE_INTEGER sz{};
-    if(!GetFileSizeEx(hFile,&sz)||sz.QuadPart<0||static_cast<size_t>(sz.QuadPart)!=f.bytes){
+    if(GetFileType(hFile)!=FILE_TYPE_DISK||!GetFileSizeEx(hFile,&sz)||sz.QuadPart<0||static_cast<size_t>(sz.QuadPart)!=f.bytes){
         CloseHandle(hFile); throw runtime_error("bad file size/type "+path.string());
     }
     HANDLE hMap=CreateFileMappingW(hFile,nullptr,PAGE_READONLY,0,0,nullptr);
@@ -77,7 +77,9 @@ static shared_ptr<const uint8_t> checked_map(const filesystem::path& dir,Pin f){
     }
     return ptr;
 #else
-    int fd=open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    // Snapshot entries in the Hugging Face cache point to content blobs.
+    // Validate the opened file, not the name. Do not block on a FIFO.
+    int fd=open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
     check(fd>=0,"open "+path.string());
     struct stat st{};
     if(fstat(fd,&st)||!S_ISREG(st.st_mode)||size_t(st.st_size)!=f.bytes){

@@ -143,7 +143,9 @@ class FormatTest(unittest.TestCase):
         plain = [{"role": "user", "content": "one two"}]
         parts = [{"role": "user", "content": [{"type": "text", "text": "one "},
                                               {"type": "text", "text": "two"}]}]
-        self.assertEqual(self.fmt.encode(parts, "low"), self.fmt.encode(plain, "low"))
+        urls = []
+        self.assertEqual(self.fmt.encode(parts, "low", images=urls), self.fmt.encode(plain, "low"))
+        self.assertEqual(urls, [])
         image = [{"role": "user", "content": [{"type": "text", "text": "see"},
                                               {"type": "image_url", "image_url": {"url": "x"}}]}]
         with self.assertRaisesRegex(ValueError, "text-only"):
@@ -155,6 +157,19 @@ class FormatTest(unittest.TestCase):
         for bad in [None, [], [{"role": "user", "content": []}], [{"role": "tool"}]]:
             with self.assertRaises(ValueError):
                 self.fmt.encode(bad, "low")
+
+    def test_image_order_and_literal_markers(self):
+        urls = []
+        parts = [dict(type="image_url", image_url=dict(url="one")),
+                 dict(type="text", text="literal <|patch|> <image>"),
+                 dict(type="image_url", image_url=dict(url="two"))]
+        ids = self.fmt.encode([dict(role="user", content=parts)], "low", images=urls)
+        self.assertEqual(urls, ["one", "two"])
+        self.assertEqual(ids.count(200092), 2)
+        for part in (None, {}, dict(type="video"), dict(type="text", text=1),
+                     dict(type="image_url", image_url="url")):
+            with self.assertRaises(ValueError):
+                self.fmt.encode([dict(role="user", content=[part])], "low", images=[])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 #include "runner/request.hpp"
 #include "runner/control.hpp"
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 
 int main() try {
@@ -20,6 +21,22 @@ int main() try {
         throw std::runtime_error("state after invalid input");
 
     glimmer::Options options;
+    if(!glimmer::parse_request(R"({"ids":[3,200092,200092],"image_rows":2,"max_tokens":1})",
+                               32,202048,ids,tokens,&options) || ids!=std::vector<int>{3,-1,-2})
+        throw std::runtime_error("image row indexing");
+    for(auto rows:{"2","0.5","-1","8193"})
+        if(glimmer::parse_request(std::string(R"({"ids":[200092],"max_tokens":1,"image_rows":)")+rows+"}",
+                                  32,202048,ids,tokens,&options))
+            throw std::runtime_error("invalid image rows accepted");
+    // Text framing must not consume CRLF or Ctrl-Z inside the binary payload.
+    std::istringstream wire("request\r\n\r\n\x1a" "next\r\nQUIT\n");
+    std::string line;
+    char payload[3];
+    if(!glimmer::read_stdio_line(wire,line) || line!="request" ||
+       !wire.read(payload,sizeof(payload)) || std::string(payload,sizeof(payload))!="\r\n\x1a" ||
+       !glimmer::read_stdio_line(wire,line) || line!="next" ||
+       !glimmer::read_stdio_line(wire,line) || line!="QUIT")
+        throw std::runtime_error("mixed text and binary framing");
     auto opts=[&](std::string fields){
         return glimmer::parse_request(R"({"ids":[1],"max_tokens":1,)"+fields+"}",32,4,ids,tokens,&options);
     };

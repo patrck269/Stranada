@@ -1,4 +1,4 @@
-"""Glimmer 1.5 text messages, native recipients and ATEM tool calls."""
+"""Glimmer 1.5 messages, native recipients and ATEM tool calls."""
 import html
 import json
 import re
@@ -19,25 +19,34 @@ def function_name(tool):
     fail("expected a function with a valid, non-reserved name")
 
 
-def text_content(body):
-    """OpenAI content parts: join text parts in order. This model reads text only."""
+def message_content(body, role, images):
     if not isinstance(body, list):
         return body
-    texts = []
+    if not body:
+        fail("expected nonempty content parts")
+    parts, has_image = [], False
     for part in body:
         kind = part.get("type") if isinstance(part, dict) else None
         if kind == "text" and isinstance(part.get("text"), str):
-            texts.append(part["text"])
+            parts.append(dict(type="text", text=part["text"]))
+        elif kind == "image_url" and role == "user" and images is not None:
+            source = part.get("image_url")
+            if not isinstance(source, dict) or not isinstance(source.get("url"), str):
+                fail("expected image_url.url")
+            if len(images) >= 8:
+                fail("expected at most eight images")
+            images.append(source["url"])
+            parts.append(dict(type="image_url"))
+            has_image = True
         elif kind in ("image_url", "input_image", "image", "input_audio", "audio", "file", "input_file"):
             fail(f"this model id is text-only: '{kind}' content parts are not supported")
         else:
             fail("expected text content parts")
-    if not texts:
-        fail("expected nonempty content parts")
-    return "".join(texts)
+    # Preserve the text-only template input even across tokenizer boundaries.
+    return parts if has_image else "".join(part["text"] for part in parts)
 
 
-def history(messages):
+def history(messages, images=None):
     if not isinstance(messages, list) or not messages:
         fail("expected nonempty messages")
     result, pending = [], {}
@@ -45,7 +54,8 @@ def history(messages):
         if not isinstance(m, dict) or m.get("role") not in (
                 "system", "developer", "user", "assistant", "tool"):
             fail("invalid message role")
-        role, body = m["role"], text_content(m.get("content"))
+        role = m["role"]
+        body = message_content(m.get("content"), role, images)
         out = dict(role=role, content=body)
         if role == "assistant":
             thought = m.get("reasoning_content") or m.get("reasoning")
@@ -83,7 +93,7 @@ def history(messages):
             if not isinstance(name, str) or not name:
                 fail("tool result needs a name or matching tool_call_id")
             out["name"] = name
-        if not isinstance(body, str) and not (body is None and out.get("tool_calls")):
+        if not isinstance(body, (str, list)) and not (body is None and out.get("tool_calls")):
             fail("expected text messages")
         result.append(out)
     return result

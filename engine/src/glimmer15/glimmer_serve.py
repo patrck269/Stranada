@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Text chat for the packed INT4 target and DFlash-2 assistant."""
+"""Chat with the packed INT4 target, image encoder and DFlash-2 assistant."""
 import argparse
 import json
 import os
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -46,21 +47,21 @@ class ChatFormat:
     def __init__(self, root):
         target = root / "packed-int4"
         self.tok = Tokenizer.from_file(str(target / "tokenizer.json"))
-        self.bos = json.loads((target / "tokenizer_config.json").read_text())["bos_token"]
-        source = (target / "chat_template.jinja").read_text()
+        self.bos = json.loads((target / "tokenizer_config.json").read_text(encoding="utf-8"))["bos_token"]
+        source = (target / "chat_template.jinja").read_text(encoding="utf-8")
         # Generation spans mark training labels only. Retain their whitespace rules.
         source = re.sub(r"{%- (?:end)?generation %}", "{%- set span = true %}", source)
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.globals["raise_exception"] = fail
         self.template = env.from_string(source)
 
-    def encode(self, messages, effort, date=None, policy=None):
+    def encode(self, messages, effort, date=None, policy=None, images=None):
         if isinstance(effort, str):
             effort = EFFORT_ALIASES.get(effort, effort)
         if effort not in EFFORTS:
             fail("unsupported reasoning_effort")
         policy = policy or Policy({})
-        messages = history(messages)
+        messages = history(messages, images)
         # The native template has no tool_choice or thinking switch.
         # Restrict available schemas and prime the corresponding recipient.
         if policy.required:
@@ -89,6 +90,7 @@ class Runner:
         # One generation at a time; /health and /v1/models do not take it.
         self.lock = threading.Lock()
         self.log = open(args.log, "a", encoding="utf-8", buffering=1) if args.log else None
+        self.vision = None
         cmd = [str(args.runner.resolve()), str(args.model_dir), "--serve-stdio",
                "--gpus", str(args.gpus), "--capacity", str(args.capacity)]
         for flag in ("cvec", "cvec_scale", "cvec_layers"):
@@ -111,7 +113,15 @@ class Runner:
         return json.loads(line)
 
     def close(self):
-        self.proc.stdin.close()
+        try:
+            if self.proc.poll() is None:
+                self.proc.stdin.write("QUIT\n")
+        except BrokenPipeError:
+            pass
+        try:
+            self.proc.stdin.close()
+        except BrokenPipeError:
+            pass
         try:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -125,7 +135,7 @@ class Runner:
         if self.log:
             self.log.write(f"{datetime.now().isoformat(timespec='seconds')} {text}\n")
 
-    def complete(self, request, send=None, alive=lambda: True):
+    def complete(self, request, send=None, alive=lambda: True, *, body_size=0):
         if not isinstance(request, dict):
             fail("expected a JSON object")
         model = request.get("model")
@@ -162,7 +172,15 @@ class Runner:
             effort = request.get("chat_template_kwargs", {}).get("reasoning_effort")
         if effort is None:
             effort = self.args.reasoning_effort
-        ids = self.format.encode(request.get("messages"), effort, policy=policy)
+        urls = []
+        ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls)
+        if not urls and body_size > 1048576:
+            fail("expected 1 to 1048576 bytes")
+        if urls:
+            if self.vision is None:
+                from glimmer_vision import Vision
+                self.vision = Vision(self.args.model_dir, self.args.vision_device)
+            ids, images = self.vision.prepare(ids, urls, self.format.tok)
         if len(ids) + limit + 16 > self.args.capacity:
             fail("prompt and output exceed capacity minus 16 reserved tokens")
         params = {k: request[k] for k in (*SAMPLING, "seed") if request.get(k) is not None}
@@ -186,12 +204,24 @@ class Runner:
 
         channels = Channels(policy, chunk)
         decoder = DecodeStream(skip_special_tokens=False)
+        if urls:
+            params["image_rows"] = sum(h * w for _, _, (h, w) in images)
+            payload, vision_stats = self.vision.features(images)
+            if len(payload) != params["image_rows"] * 6656 * 2:
+                raise RuntimeError("unexpected image embedding size")
         if not alive():
             raise ConnectionAbortedError("client left before generation")
         self.proc.stdin.write(json.dumps(params, allow_nan=False) + "\n")
         row = self.read()
         if "error" in row:
             fail(row["error"])
+        if urls:
+            if row.get("image_bytes") != len(payload):
+                self.proc.kill()
+                raise RuntimeError("incompatible image protocol")
+            self.proc.stdin.buffer.write(payload)
+            self.proc.stdin.buffer.flush()
+            row = self.read()
         # Always drain the current response on disconnect or malformed output.
         # A subsequent client must never consume the previous turn's IDs.
         finish = "cancelled"
@@ -224,6 +254,8 @@ class Runner:
                      total_tokens=len(ids) + len(output),
                      prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
         row["prefill_ms"] = row["pp_s"] * 1000
+        if urls:
+            row.update(vision_stats)
         if stream:
             chunk({}, finish)
             if opts.get("include_usage"):
@@ -295,11 +327,13 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= 1048576:
+            if size <= 0:
                 fail("expected 1 to 1048576 bytes")
+            if size > 16 << 20:
+                fail("expected a request up to 16 MiB")
             request = json.loads(self.rfile.read(size))
             with self.server.runner.lock:
-                result = self.server.runner.complete(request, event, self.alive)
+                result = self.server.runner.complete(request, event, self.alive, body_size=size)
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
@@ -348,6 +382,7 @@ def main():
     parser.add_argument("--model-dir", required=True, type=Path)
     parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner.exe" if os.name == "nt" else "build/glimmer_runner"))
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"), default="auto")
     parser.add_argument("--capacity", "--max-context", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
@@ -360,6 +395,7 @@ def main():
     parser.add_argument("--log", type=Path, default=os.environ.get("GLIMMER_LOG"),
                         help="append runner stderr and one line per request (env GLIMMER_LOG)")
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     runner = Runner(args)
     try:
         if args.command == "chat":
