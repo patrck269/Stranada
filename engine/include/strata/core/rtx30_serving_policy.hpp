@@ -10,6 +10,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <initializer_list>
 #include <cstdint>
 #include <vector>
 
@@ -114,6 +117,97 @@ inline WriterWindowPlan plan_rtx30_writer_window(
     for (const auto& pk : plan.picks) total += 1 + pk.extra_rows;
     plan.total_rows = total;
     return plan;
+}
+
+// Compare two schedules for the same one-draft-per-slot verifier, never speculation on/off.
+// A policy instance belongs to one model/device load; its bounded buckets contain no prompt data.
+class BatchMtpPolicy {
+public:
+    static constexpr int max_slots = 8;
+    enum class Arm { Serial, Fused };
+    static int bucket(int slots, int64_t max_pos, int sampled) {
+        if (slots < 2 || slots > max_slots || sampled < 0 || sampled > slots) return -1;
+        const int context = max_pos < 8192 ? 0 : max_pos < 32768 ? 1 : max_pos < 131072 ? 2 : 3;
+        const int sampling = sampled == 0 ? 0 : sampled == slots ? 2 : 1;
+        return ((slots - 2) * 4 + context) * 3 + sampling;
+    }
+    Arm choose(int key) {
+        auto& b = buckets_[key];
+        // Alternate on attribution failures too (e.g. a new request joining during warm-up).
+        if (++b.calls == 32) {
+            b.calls = 0;
+            return b.best == Arm::Fused ? Arm::Serial : Arm::Fused;
+        }
+        if (b.serial.n < min_evidence || b.fused.n < min_evidence) {
+            if (b.serial.n == b.fused.n) {
+                b.warm_fused = !b.warm_fused;
+                return b.warm_fused ? Arm::Fused : Arm::Serial;
+            }
+            return b.serial.n < b.fused.n ? Arm::Serial : Arm::Fused;
+        }
+        return b.best;
+    }
+    void observe(int key, Arm arm, int committed, double ms) {
+        if (committed <= 0 || !std::isfinite(ms) || ms <= 0.0) return;
+        auto& b = buckets_[key];
+        auto& a = arm == Arm::Fused ? b.fused : b.serial;
+        const double unit = ms / committed;
+        a.ms_per_token = a.n ? 0.875 * a.ms_per_token + 0.125 * unit : unit;
+        if (a.n < min_evidence) ++a.n;
+        if (b.serial.n < min_evidence || b.fused.n < min_evidence) return;
+        if (b.fused.ms_per_token < b.serial.ms_per_token * 0.97) b.best = Arm::Fused;
+        else if (b.serial.ms_per_token < b.fused.ms_per_token * 0.97) b.best = Arm::Serial;
+    }
+
+private:
+    static constexpr unsigned min_evidence = 8;
+    struct Stats { double ms_per_token = 0; unsigned n = 0; };
+    struct Bucket {
+        Stats serial, fused;
+        Arm best = Arm::Fused;
+        unsigned calls = 0;
+        bool warm_fused = false;
+    };
+    std::array<Bucket, (max_slots - 1) * 4 * 3> buckets_{};
+};
+
+/// STRATA_RTX30_Q4_BATCH_MTP_CAP=N (with STRATA_BATCH_MTP_FUSED=1): rows of the solo drafter's scratch, so one fused
+/// launch drafts up to N active slots instead of chunks of --spec rows.  cap <= 0 or a single slot: the stock rows.
+inline int rtx30_batch_mtp_rows(int spec, int batch, int cap, int narrow_t) {
+    const int stock = std::min(spec, narrow_t);
+    if (cap <= 0 || batch < 2) return stock;
+    return std::max(stock, std::min({batch, cap, narrow_t}));
+}
+
+/// STRATA_RTX30_Q4_BATCH_MTP_FULL_SKIP=1: under the decode-first planner every active writer takes one row before any
+/// draft row, so a window with `next_active >= win_cap` writers has no room for a proposal.  Drafting for it is skipped.
+inline bool rtx30_batch_drafts_unused(int next_active, int win_cap) {
+    return win_cap > 0 && next_active >= win_cap;
+}
+
+/// Grouped GDN commit of a batch window whose row groups are `rows` (contiguous per slot).
+/// `groups_on` = STRATA_BATCH_GDN_GROUPS; `wide` = the NV8211 / KQP / AMD widths; `rtx30` = STRATA_RTX30_Q4_BATCH_GDN_COMMIT
+/// (sm_86 only, independent of NV8211); `kqp_conv` = the KQP / AMD one-launch conv commit.  With every switch off this is
+/// the stock rule: grouped only for one-row runs of at most 8 rows.
+struct GdnCommitPlan {
+    bool grouped = false;        ///< one gdn_step_norm_groups launch per layer
+    bool grouped_conv = false;   ///< one gdn_conv_commit_groups launch per layer
+};
+inline GdnCommitPlan plan_gdn_batch_commit(const int* rows, int S, int max_groups, bool groups_on, bool wide, bool rtx30,
+                                           bool kqp_conv) {
+    GdnCommitPlan p;
+    int n_groups = 0;
+    bool one_row = true;
+    for (int t = 0; t < S;) {
+        const int first = t;
+        while (t < S && rows[t] == rows[first]) ++t;
+        one_row = one_row && t - first == 1;
+        ++n_groups;
+    }
+    p.grouped = (groups_on || rtx30) && n_groups > 0 && n_groups <= max_groups;
+    if (p.grouped && !wide && !rtx30) p.grouped = S <= 8 && one_row;
+    p.grouped_conv = p.grouped && (kqp_conv || rtx30);
+    return p;
 }
 
 /// Default Green Context prefill SM partition for sm_86 cards when STRATA_RTX30_Q4 is active and

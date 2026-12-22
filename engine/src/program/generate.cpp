@@ -234,8 +234,8 @@
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/core/rtx30_firstuse.hpp"
 #include "strata/core/rtx30_q4_draft.hpp"
-#include "strata/core/rtx30_serving_policy.hpp"
 #endif  // STRATA_RTX30_CUDA
+#include "strata/core/rtx30_serving_policy.hpp"   // pure CPU (the batch MTP policy is named on every backend)
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
 // STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
@@ -9379,6 +9379,30 @@ int main(int argc, char** argv) {
     // STRATA_PIPED_MTP, a group's rows: its slots, each its token and its proposals ((slots) * (1 + proposals), one slot
     // per group = at most --spec rows).  A function, not a number: --batch (the slots that fit) and the groups are final
     // only after this point, at the verifiers' init, and the plain value must stay what it was there.
+    static const bool batch_mtp_fused = [] {
+        const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0';
+        return strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch();
+    }();
+#if defined(STRATA_RTX30_CUDA) && defined(STRATA_Q4_OPT)
+    const bool rtx30_q4_batch = strata::core::rtx30_q4_active(primary_device);
+    const int rtx30_mtp_cap = rtx30_q4_batch && batch_mtp_fused
+        ? std::clamp(strata::core::rtx30_q4_env_int("STRATA_RTX30_Q4_BATCH_MTP_CAP", 0), 0, strata::kernels::kVerifyNarrowT)
+        : 0;
+    const bool rtx30_mtp_ids_only = rtx30_q4_batch &&
+        strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_BATCH_MTP_IDS_ONLY", false);
+    const bool rtx30_mtp_adaptive = rtx30_q4_batch && batch_mtp_fused &&
+        strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_BATCH_MTP_ADAPTIVE", false);
+    const bool rtx30_mtp_full_skip = rtx30_q4_batch &&
+        strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_BATCH_MTP_FULL_SKIP", false);
+    const bool rtx30_mtp_stats = rtx30_q4_batch && (batch_mtp_fused || rtx30_mtp_full_skip);
+#else
+    const int rtx30_mtp_cap = 0;
+    const bool rtx30_mtp_ids_only = false;
+    const bool rtx30_mtp_adaptive = false;
+    const bool rtx30_mtp_full_skip = false;
+    const bool rtx30_mtp_stats = false;
+#endif
     auto batch_mtp_wide = [&] {
         const char* v = std::getenv("STRATA_BATCH_MTP_WIDE");
         const bool on = (v != nullptr && v[0] != '\0') ? (v[0] != '0') : (strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch());
@@ -10020,7 +10044,11 @@ int main(int argc, char** argv) {
         // the next window's drafts), and the round/step graphs carry the forcing kernel
         // (--lookup-max-t past kVerifyNarrowT: the drafter keeps kVerifyNarrowT rows, MtpDrafter::draft_long catches a
         // longer window up in parts)
-        const int mtp_t = (o.batch > 1 && batch_mtp && !batch_df2_wanted && stages.empty() && strata::core::kqp_parallel_or_amd_batch())
+        const bool expand_rtx30_mtp = rtx30_mtp_cap > 0 && o.batch > 1 && batch_mtp && !batch_df2_wanted &&
+                                       !piped_mtp && stages.empty() && o.pipeline_windows < 2;
+        const int mtp_t = expand_rtx30_mtp
+                              ? strata::core::rtx30_batch_mtp_rows(o.spec, o.batch, rtx30_mtp_cap, strata::kernels::kVerifyNarrowT)
+                              : (o.batch > 1 && batch_mtp && !batch_df2_wanted && stages.empty() && strata::core::kqp_parallel_or_amd_batch())
                               ? std::min(std::max(o.batch, o.spec), (int) strata::kernels::kQsaAttnMaxSlots)
                               : (o.batch > 1 && batch_mtp && !batch_df2_wanted && stages.empty() && strata::core::r9700_q4_active())
                               ? std::min(std::max(o.batch, o.spec), (int) strata::kernels::kVerifyNarrowT)
@@ -10035,7 +10063,8 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) {
             mtp.set_ple_session(&ss);
-            if (mtp_t > o.spec && strata::core::kqp_parallel_or_amd_batch()) mtp.set_max_drafts(std::max(1, o.spec - 1));
+            if (mtp_t > o.spec && (strata::core::kqp_parallel_or_amd_batch() || expand_rtx30_mtp))
+                mtp.set_max_drafts(std::max(1, o.spec - 1));
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
@@ -20186,6 +20215,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids;
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
+            bool sampled = false;         ///< only used to bucket the RTX 30 batch MTP policy; the verifier owns sampling
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             uint64_t cached_tick = 0;      ///< monotonic LRU tick (set on activation and finish/cache)
             bool commit_pending = false;   ///< pmtp: deferred batch_commit_rows queued on vk.stream() until pmtp_settle()
@@ -20411,6 +20441,9 @@ int main(int argc, char** argv) {
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+        int64_t bt_offered = 0;   // proposed rows, not the committed base rows (fairness can suppress proposals)
+        int64_t bt_mtp_fused = 0, bt_mtp_serial = 0, bt_mtp_skipped = 0;
+        double bt_mtp_fused_ms = 0, bt_mtp_serial_ms = 0;
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -21123,6 +21156,14 @@ int main(int argc, char** argv) {
             sl.pen_n = 0;
             sl.pad_ready = true;
         };
+        using BatchMtpPolicy = strata::core::BatchMtpPolicy;
+        BatchMtpPolicy mtp_policy;
+        struct BatchMtpTrial {
+            int bucket = -1;
+            BatchMtpPolicy::Arm arm = BatchMtpPolicy::Arm::Fused;
+            double draft_ms = 0;
+            std::array<uint64_t, BatchMtpPolicy::max_slots> request_ids{};
+        } mtp_trial;
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -21901,6 +21942,7 @@ int main(int argc, char** argv) {
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
             }
+            bt_offered += step_off;
             if (kqp_ring_batch_mtp && step_off > 0) {
                 const double r_acc = (double) step_acc / (double) step_off;
                 kqp_spec_acc_ema = (kqp_spec_obs == 0) ? r_acc : (0.75 * kqp_spec_acc_ema + 0.25 * r_acc);
@@ -21912,12 +21954,34 @@ int main(int argc, char** argv) {
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
             // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
             // multi-slot forward pass on solo `mtp` (1x MTP + draft-head weight read instead of A separate passes).
-            static const bool batch_mtp_fused = [] {
-                const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
-                if (v != nullptr && v[0] != '\0') return v[0] != '0';
-                return strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch();
-            }();
             const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && stages.empty();
+            // STRATA_RTX30_Q4_BATCH_MTP_FULL_SKIP=1: the slots' drafts are made after the emit loop, and not at all when
+            // the next window has a row for each writer only (the decode-first planner gives a slot without a draft
+            // no proposal row).  The skipped cells of the slot's draft K/V are not rebuilt: drafts only, never output.
+#if defined(STRATA_RTX30_CUDA) && defined(STRATA_Q4_OPT)
+            const bool skip_full_mtp = rtx30_mtp_full_skip && rtx30_fair_on && batch_mtp && !batch_df2 && stages.empty() &&
+                                       !kqp_ring_batch_mtp;
+#else
+            constexpr bool skip_full_mtp = false;
+#endif
+            const bool defer_mtp = try_fused_mtp || skip_full_mtp;
+            const bool measure_mtp = rtx30_mtp_adaptive && try_fused_mtp && !kqp_ring_batch_mtp &&
+                !in_prompt_read && !in_conc_prompt_read && !async_commit_active && !bucket_padded && !fixed &&
+                !skv_no_drafts && S == 2 * A && A == nact_all && A >= 2 && A <= BatchMtpPolicy::max_slots;
+            BatchMtpTrial next_mtp_trial;
+            if (measure_mtp) {
+                int64_t max_pos = 0;
+                int sampled = 0;
+                bool uniform = true;
+                for (int a = 0; a < A; ++a) {
+                    const BSlot& sl = bs[(size_t) active[a]];
+                    next_mtp_trial.request_ids[(size_t) a] = sl.req_gen;
+                    max_pos = std::max(max_pos, (int64_t) pos[first[a]]);
+                    sampled += sl.sampled;
+                    uniform = uniform && nrow[a] == 2 && !sl.stop;
+                }
+                if (uniform) next_mtp_trial.bucket = BatchMtpPolicy::bucket(A, max_pos, sampled);
+            }
             struct PendingSlotMtp {
                 int b = -1;
                 int first = 0;
@@ -21925,7 +21989,7 @@ int main(int argc, char** argv) {
                 int nrow = 1;
             };
             std::vector<PendingSlotMtp> pending_mtp;
-            if (try_fused_mtp) pending_mtp.reserve((size_t) A);
+            if (defer_mtp) pending_mtp.reserve((size_t) A);
             std::vector<int> shared_kv_pending_release;
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
@@ -22056,7 +22120,7 @@ int main(int argc, char** argv) {
                 }
 #endif
                 if (batch_mtp && !batch_df2 && sl.active) {
-                    if (try_fused_mtp) {
+                    if (defer_mtp) {
                         pending_mtp.push_back({b, first[t], keep[b], nrow[t]});
                     } else {
                         // The slot's residual rows (the final residuals of the last stage: ver.final_R_all() follows the
@@ -22092,14 +22156,20 @@ int main(int argc, char** argv) {
                 sl.draft_ready = true;
             }
 #endif
-            if (try_fused_mtp) {
+            if (defer_mtp) {
                 // Flush BT/BDONE tokens immediately so clients receive them before MTP drafting finishes.
                 std::fflush(stdout);
                 if (!pending_mtp.empty()) {
                     int next_active = 0;
                     for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active) ++next_active;
                     const int next_extra = kqp_ring_batch_mtp ? kqp_snap_extra(next_active) : 1;
-                    if (next_extra <= 0) {
+                    if (skip_full_mtp && strata::core::rtx30_batch_drafts_unused(next_active, win_cap)) {
+                        for (const PendingSlotMtp& pm : pending_mtp) {
+                            bs[(size_t) pm.b].n_drafts = 0;
+                            bs[(size_t) pm.b].draft_ready = false;
+                        }
+                        bt_mtp_skipped += (int64_t) pending_mtp.size();
+                    } else if (next_extra <= 0) {
                         for (const PendingSlotMtp& pm : pending_mtp) {
                             bs[(size_t) pm.b].n_drafts = 0;
                             bs[(size_t) pm.b].draft_ready = false;
@@ -22147,10 +22217,23 @@ int main(int argc, char** argv) {
                                 items[i].pos0 = pos[pm.first];
                                 items[i].keep = pm.keep;
                                 items[i].out_drafts = sl.draft.data();
-                                items[i].out_prob = sl.dprob.data();
+                                items[i].out_prob = rtx30_mtp_ids_only && !kqp_ring_batch_mtp ? nullptr : sl.dprob.data();
                             }
-                            if ((kqp_ring_batch_mtp ? items.size() >= 1 : items.size() >= 2) &&
-                                mtp.can_draft_slots(items.data(), (int) items.size(), next_extra)) {
+                            const bool can_fuse = try_fused_mtp && (kqp_ring_batch_mtp ? items.size() >= 1 : items.size() >= 2) &&
+                                mtp.can_draft_slots(items.data(), (int) items.size(), next_extra);
+                            // Credit this verdict to the previous round's drafter, not the drafter about to run.
+                            // Never learn from a changed cohort, a throttled/partial window or a captured verifier.
+                            const bool comparable = can_fuse && next_mtp_trial.bucket >= 0 &&
+                                items.size() == (size_t) A && next_extra == 1;
+                            if (comparable && next_mtp_trial.bucket == mtp_trial.bucket &&
+                                next_mtp_trial.request_ids == mtp_trial.request_ids &&
+                                strata::core::Verifier::graphs_made() == batch_caps_before)
+                                mtp_policy.observe(mtp_trial.bucket, mtp_trial.arm, A + (int) step_acc,
+                                                   mtp_trial.draft_ms + msd(w0, w2));
+                            next_mtp_trial.arm = comparable ? mtp_policy.choose(next_mtp_trial.bucket) : BatchMtpPolicy::Arm::Fused;
+                            const auto mtp_started = Clock::now();
+                            const bool used_fused = can_fuse && next_mtp_trial.arm == BatchMtpPolicy::Arm::Fused;
+                            if (used_fused) {
                                 if (!mtp.draft_slots(items.data(), (int) items.size(), err, next_extra)) {
                                     std::printf("ERR batch MTP fused: %s\n", err.c_str());
                                     return false;
@@ -22176,6 +22259,15 @@ int main(int argc, char** argv) {
                                     sl.draft_ready = true;
                                 }
                             }
+                            const double draft_ms = msd(mtp_started, Clock::now());
+                            if (used_fused) {
+                                ++bt_mtp_fused;
+                                bt_mtp_fused_ms += draft_ms;
+                            } else {
+                                ++bt_mtp_serial;
+                                bt_mtp_serial_ms += draft_ms;
+                            }
+                            if (comparable) next_mtp_trial.draft_ms = draft_ms;
                         }
                         for (const SfxHit& h : sfx_hits) {
                             BSlot& sl = bs[(size_t) h.b];
@@ -22242,6 +22334,10 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+            }
+            if (rtx30_mtp_adaptive) {
+                if (next_mtp_trial.draft_ms <= 0) next_mtp_trial.bucket = -1;
+                mtp_trial = next_mtp_trial;
             }
             const Clock::time_point w3 = Clock::now();
             bt_emit += msd(w2, w3);
@@ -22331,10 +22427,20 @@ int main(int argc, char** argv) {
                     bt_df2_backoff_windows = 0;
                 }
 #endif
-                if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
+                if (batch_mtp) {   // each slot-window offers one proposal and yields 1 + (accepted) tokens
                     std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
                                  (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
                                  100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                    if (rtx30_mtp_stats)
+                        std::fprintf(stderr, "strata batch: MTP proposal rows verified %lld (%.1f%% accepted); draft dispatches "
+                                             "fused=%lld (%.1f ms) serial=%lld (%.1f ms); slot drafts skipped in full windows %lld\n",
+                                     (long long) bt_offered,
+                                     100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_offered, 1),
+                                     (long long) bt_mtp_fused, bt_mtp_fused_ms,
+                                     (long long) bt_mtp_serial, bt_mtp_serial_ms, (long long) bt_mtp_skipped);
+                }
+                bt_mtp_fused = bt_mtp_serial = bt_offered = bt_mtp_skipped = 0;
+                bt_mtp_fused_ms = bt_mtp_serial_ms = 0;
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
@@ -24924,6 +25030,7 @@ int main(int argc, char** argv) {
                     held.resize((size_t) rd_from);
                     const bool held_cvec = sl.cvec;
                     sl = BSlot{};
+                    sl.sampled = !rd_sp.greedy && rd_sp.temperature > 0;
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
@@ -25017,6 +25124,7 @@ int main(int argc, char** argv) {
                     std::vector<ConvCheckpoint> kept = std::move(sl.checks);
                     const bool held_cvec = sl.cvec;
                     sl = BSlot{};
+                    sl.sampled = !rd_sp.greedy && rd_sp.temperature > 0;
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
@@ -31428,6 +31536,7 @@ int main(int argc, char** argv) {
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
+                    sl.sampled = !req_sp.greedy && req_sp.temperature > 0;
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     sl.cached_tick = ++slot_cache_clock;

@@ -208,6 +208,120 @@ int main() {
               "PR13: KV pool exhaustion queues explicitly without OOM");
     }
 
+    {
+        using Arm = BatchMtpPolicy::Arm;
+        const int key = BatchMtpPolicy::bucket(3, 8191, 3);
+        const int other = BatchMtpPolicy::bucket(3, 8192, 3);
+        const int mixed = BatchMtpPolicy::bucket(3, 8191, 1);
+        check(key != other && key != mixed && key != BatchMtpPolicy::bucket(2, 8191, 2),
+              "MTP dispatch: context, active slots, and sampler mix are separate");
+        check(BatchMtpPolicy::bucket(1, 0, 0) == -1 && BatchMtpPolicy::bucket(9, 0, 0) == -1,
+              "MTP dispatch: single requests and oversized cohorts are ineligible");
+        BatchMtpPolicy p;
+        for (int i = 0; i < 8; ++i)
+            p.observe(key, Arm::Fused, 9, 20.0);
+        p.observe(key, Arm::Serial, 0, 0.01);
+        check(p.choose(key) == Arm::Serial, "MTP dispatch: failed/empty verdict is not evidence");
+        for (int i = 0; i < 8; ++i)
+            p.observe(key, Arm::Serial, 3, 10.0);
+        check(p.choose(key) == Arm::Fused, "MTP dispatch: prefer more committed tokens/ms, not cheaper windows");
+        check(p.choose(other) == Arm::Fused && p.choose(other) == Arm::Serial,
+              "MTP dispatch: a new bucket learns both arms without inheriting the previous winner");
+
+        for (int i = 0; i < 64; ++i)
+            p.observe(key, Arm::Serial, 9, 10.0);
+        check(p.choose(key) == Arm::Serial, "MTP dispatch: sustained changes can switch the winner");
+        for (int i = 0; i < 64; ++i)
+            p.observe(key, Arm::Fused, 9, 9.95);
+        check(p.choose(key) == Arm::Serial, "MTP dispatch: a negligible improvement does not switch back");
+        int probes = 0;
+        for (int i = 0; i < 32; ++i) probes += p.choose(key) == Arm::Fused ? 1 : 0;
+        check(probes == 1, "MTP dispatch: the losing arm gets one periodic probe");
+
+        BatchMtpPolicy fresh;
+        check(fresh.choose(key) == Arm::Fused && fresh.choose(key) == Arm::Serial,
+              "MTP dispatch: runtime reload discards old evidence");
+    }
+
+    // STRATA_RTX30_Q4_BATCH_MTP_CAP: the fused drafter's scratch rows.
+    {
+        check(rtx30_batch_mtp_rows(2, 8, 0, 8) == 2 && rtx30_batch_mtp_rows(12, 8, 0, 8) == 8,
+              "MTP_CAP off: the stock min(--spec, narrow) rows");
+        check(rtx30_batch_mtp_rows(2, 8, 8, 8) == 8 && rtx30_batch_mtp_rows(2, 3, 8, 8) == 3,
+              "MTP_CAP=8: one fused launch covers every slot (8 of 8, 3 of 3)");
+        check(rtx30_batch_mtp_rows(2, 8, 4, 8) == 4 && rtx30_batch_mtp_rows(2, 8, 16, 8) == 8,
+              "MTP_CAP: bounded by the cap and by the narrow drafter rows (also on a 16-row build)");
+        check(rtx30_batch_mtp_rows(4, 2, 8, 8) == 4 && rtx30_batch_mtp_rows(2, 1, 8, 8) == 2,
+              "MTP_CAP: never below --spec rows; a single slot keeps the stock rows");
+    }
+
+    // STRATA_RTX30_Q4_BATCH_MTP_FULL_SKIP: skip exactly when the decode-first planner leaves no proposal row.
+    {
+        bool agree = true;
+        for (int cap : {8, 16}) {
+            for (int n = 1; n <= 12; ++n) {
+                std::vector<WriterSlotDemand> slots;
+                for (int i = 0; i < n; ++i) slots.push_back({i, true, 100.0, 1});
+                const auto plan = plan_rtx30_writer_window(slots, cap, 100.0, 35.0, false);
+                int extra = 0;
+                for (const auto& pk : plan.picks) extra += pk.extra_rows;
+                agree = agree && ((extra == 0) == rtx30_batch_drafts_unused(n, cap));
+            }
+        }
+        check(agree, "FULL_SKIP: drafts are skipped iff the planned window has no draft row");
+        check(rtx30_batch_drafts_unused(8, 8) && !rtx30_batch_drafts_unused(7, 8) && !rtx30_batch_drafts_unused(8, 16),
+              "FULL_SKIP: 8 writers fill an 8-row window, not a 16-row one");
+    }
+
+    // STRATA_RTX30_Q4_BATCH_GDN_COMMIT: grouped commit plan.
+    {
+        // The rule capture_commit_batch had before the switch (REVIEW-NV M3).
+        auto stock = [](const int* rows, int S, int max_groups, bool groups_on, bool wide, bool kqp) {
+            int n = 0;
+            for (int t = 0; t < S;) {
+                const int first = t;
+                while (t < S && rows[t] == rows[first]) ++t;
+                ++n;
+            }
+            bool grp = groups_on && n > 0 && n <= max_groups;
+            if (grp && !wide) {
+                grp = S <= 8;
+                for (int t = 1; grp && t < S; ++t) grp = rows[t] != rows[t - 1];
+            }
+            return GdnCommitPlan{grp, grp && kqp};
+        };
+        bool same = true;
+        int rows[36];
+        // every layout of up to 12 slots with runs of 1..3 rows (base-3 digits), every switch combination
+        for (int slots = 1; slots <= 12; ++slots) {
+            int code_end = 1;
+            for (int i = 0; i < slots; ++i) code_end *= 3;
+            for (int code = 0; code < code_end; code += (slots > 8 ? 7 : 1)) {
+                int S = 0, c = code;
+                for (int b = 0; b < slots; ++b, c /= 3)
+                    for (int r = 0; r <= c % 3; ++r) rows[S++] = b;
+                for (int sw = 0; sw < 8; ++sw) {
+                    const bool g = sw & 1, w = sw & 2, k = sw & 4;
+                    const GdnCommitPlan a = plan_gdn_batch_commit(rows, S, 8, g, w, false, k);
+                    const GdnCommitPlan e = stock(rows, S, 8, g, w, k);
+                    same = same && a.grouped == e.grouped && a.grouped_conv == e.grouped_conv;
+                }
+            }
+        }
+        check(same, "GDN_COMMIT off: the stock grouped-commit rule, layout for layout");
+        const int spec8[16] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
+        const GdnCommitPlan on = plan_gdn_batch_commit(spec8, 16, 16, false, false, true, false);
+        const GdnCommitPlan off = plan_gdn_batch_commit(spec8, 16, 16, true, false, false, false);
+        check(on.grouped && on.grouped_conv && !off.grouped,
+              "GDN_COMMIT: 8 slots x 2 rows commit in one launch per layer (stock: per slot)");
+        const int one[3] = {0, 1, 2};
+        check(plan_gdn_batch_commit(one, 3, 8, false, false, true, false).grouped_conv &&
+              !plan_gdn_batch_commit(one, 3, 8, true, false, false, false).grouped_conv,
+              "GDN_COMMIT: the conv commit is grouped too, without the KQP switches");
+        check(!plan_gdn_batch_commit(spec8, 16, 4, false, false, true, false).grouped,
+              "GDN_COMMIT: more groups than the kernel takes keeps per-slot launches");
+    }
+
     std::printf("%s\n", g_fail == 0 ? "rtx30_serving_policy_test: all passed" : "rtx30_serving_policy_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }

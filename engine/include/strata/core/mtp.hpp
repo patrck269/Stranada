@@ -315,10 +315,10 @@ private:
                             const int32_t* pos_kv_d = nullptr);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
                            std::string& err, int64_t slot_window = -1, int64_t slot_cap = -1, int out_step = 0,
-                           const int32_t* floor_d = nullptr);
+                           const int32_t* floor_d = nullptr, bool want_prob = true);
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err,
-                             int64_t slot_window = -1, int64_t slot_cap = -1, int n_drafts = 1, bool has_floor = false);
+                             int64_t slot_window, int64_t slot_cap, int n_drafts, bool has_floor, bool want_prob);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)

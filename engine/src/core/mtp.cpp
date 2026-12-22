@@ -38,6 +38,9 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
+#if defined(STRATA_RTX30_CUDA) && defined(STRATA_Q4_OPT)
+#include "strata/core/rtx30_q4.hpp"
+#endif
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -62,6 +65,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
@@ -3583,7 +3587,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
 
 bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states,
                                    cudaStream_t cs, std::string& err, int64_t slot_window, int64_t slot_cap,
-                                   int out_step, const int32_t* floor_d) {
+                                   int out_step, const int32_t* floor_d, bool want_prob) {
     using namespace strata::kernels;
     if (!decode_ready(err)) return false;
     const ModelGeometry& g = *g_;
@@ -3825,12 +3829,14 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             sp_g.temperature = 0.0f;
             sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp_g, out_ids_, cs);
         }
-        if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
-        else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+        if (want_prob) {
+            if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
+            else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+        }
         if (sub) map_ids(out_ids_, dvocab_, T, cs);
         const int out_off = out_step * bm_max_t_;
         const MappedCopy out_c[2] = {{m_bm_out_ + out_off, out_ids_, T}, {m_bm_prob_ + out_off, probs_, T}};
-        copy_from_mapped_multi(out_c, 2, cs);
+        copy_from_mapped_multi(out_c, want_prob ? 2 : 1, cs);
     } catch (const std::exception& e) {
         err = std::string("mtp batch rest: ") + e.what();
         return false;
@@ -3840,7 +3846,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
 
 bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                                      QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err,
-                                     int64_t slot_window, int64_t slot_cap, int n_drafts, bool has_floor) {
+                                     int64_t slot_window, int64_t slot_cap, int n_drafts, bool has_floor, bool want_prob) {
     auto it = bm_graphs_.find(key);
     if (it != bm_graphs_.end()) {
         bm_used_[key] = ++bm_tick_;
@@ -3911,7 +3917,7 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
         ok = record_front_slots(n_acc, bm_tok_ + M, st_d, ps_d, bm_Rin_acc_, states_acc, cs_, err, pskv_d);
         if (ok)
             ok = record_rest_slots(n_acc, st_d, ps_d, states_acc, cs_, err, slot_window, slot_cap, d,
-                                   has_floor ? bm_floor_ : nullptr);
+                                   has_floor ? bm_floor_ : nullptr, want_prob);
     }
     cudaGraphExec_t exec = nullptr;
     if (!finish_capture(cs_, ok, exec, "batch slots", err)) return false;
@@ -3941,7 +3947,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
     // Canonicalize order by slot pointer so round-robin slot rotation reuses the exact same captured graphs.
     std::vector<int> order((size_t) n_items);
     for (int i = 0; i < n_items; ++i) order[(size_t) i] = i;
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return items[a].slot < items[b].slot; });
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return std::less<const MtpDrafter*>{}(items[a].slot, items[b].slot); });
 
     const int64_t NH = g_->n_head;
     const int64_t NKV = g_->n_head_kv;
@@ -3959,6 +3965,14 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
     };
 
     static const bool direct_r97 = strata::core::r9700_q4_env_sub("STRATA_BATCH_MTP_NOGRAPH", true);
+#if defined(STRATA_RTX30_CUDA) && defined(STRATA_Q4_OPT)
+    // The slot KV arenas live for the drafter's lifetime. Keep their addresses in the graph key,
+    // but do not key the heavy forward on the subset that accepted the previous proposal.
+    const bool split_batch_graph = strata::core::rtx30_q4_active(device_) &&
+                                   strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_MTP_SPLIT_GRAPH", false);
+#else
+    const bool split_batch_graph = false;
+#endif
     for (int base = 0; base < n_items; base += M) {
         const int chunk = std::min(M, n_items - base);
         QsaState* states_cu[64] = {};
@@ -3966,10 +3980,12 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         int cu_items[64] = {};
         int n_cu = 0;
         int max_keep = 1;
+        bool want_prob = false;
         for (int i = 0; i < chunk; ++i) {
             const int idx = order[(size_t) (base + i)];
             const BatchSlotDraft& it = items[idx];
             states_acc[i] = &it.slot->kv_state_rw();
+            want_prob = want_prob || it.out_prob != nullptr;
             if (it.keep > max_keep) max_keep = it.keep;
             if (it.keep == 2) {
                 cu_items[n_cu] = idx;
@@ -3978,17 +3994,19 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             }
         }
         const bool multi_mode = (n_drafts > 1) || (max_keep > 2) || (sl_win != window_) || (sl_cap != cap_) ||
-                                strata::core::kqp_parallel_or_amd_batch();
+                                strata::core::kqp_parallel_or_amd_batch() || split_batch_graph;
         const bool use_direct = multi_mode || (strata::core::r9700_q4_active() && direct_r97);
         cudaGraphExec_t exec = nullptr;
         if (!use_direct) {
             std::vector<uintptr_t> key;
-            key.reserve((size_t) (2 + n_cu + chunk));
+            key.reserve((size_t) (3 + n_cu + chunk));
             key.push_back((uintptr_t) n_cu);
             key.push_back((uintptr_t) chunk);
+            key.push_back((uintptr_t) want_prob);
             for (int c = 0; c < n_cu; ++c) key.push_back((uintptr_t) states_cu[c]);
             for (int i = 0; i < chunk; ++i) key.push_back((uintptr_t) states_acc[i]);
-            if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err)) return false;
+            if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err,
+                                     sl_win, sl_cap, 1, false, want_prob)) return false;
         }
 
         const Clock::time_point t0 = Clock::now();
@@ -4062,18 +4080,21 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 const char* v = std::getenv("STRATA_BATCH_MTP_NOGRAPH");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
-            const bool chunk_pow2 = (chunk == 16 || chunk == 32 || chunk == 64 || chunk == bm_max_t_);
-            const bool use_multi_graph = !multi_nograph && !strata::core::r9700_q4_active() && chunk_pow2;
+            const bool graph_width = split_batch_graph || chunk == 16 || chunk == 32 || chunk == 64 || chunk == bm_max_t_;
+            const bool use_multi_graph = !multi_nograph && !strata::core::r9700_q4_active() && graph_width;
             if (use_multi_graph) {
                 std::vector<uintptr_t> gkey;
-                gkey.reserve((size_t) (5 + chunk));
+                gkey.reserve((size_t) (7 + chunk));
                 gkey.push_back((uintptr_t) 0x4D545047u);
                 gkey.push_back((uintptr_t) chunk);
                 gkey.push_back((uintptr_t) n_drafts);
-                gkey.push_back((uintptr_t) ((uint64_t) sl_win ^ ((uint64_t) sl_cap << 20) ^ (has_floor ? 1ull : 0ull)));
+                gkey.push_back((uintptr_t) sl_win);
+                gkey.push_back((uintptr_t) sl_cap);
+                gkey.push_back((uintptr_t) has_floor);
+                gkey.push_back((uintptr_t) want_prob);
                 for (int i = 0; i < chunk; ++i) gkey.push_back((uintptr_t) states_acc[i]);
                 cudaGraphExec_t mexec = nullptr;
-                if (!capture_batch_slots(gkey, 0, nullptr, chunk, states_acc, mexec, err, sl_win, sl_cap, n_drafts, has_floor))
+                if (!capture_batch_slots(gkey, 0, nullptr, chunk, states_acc, mexec, err, sl_win, sl_cap, n_drafts, has_floor, want_prob))
                     return false;
                 if (cudaGraphLaunch(mexec, cs_) != cudaSuccess) {
                     err = std::string("mtp batch multi graph: ") + cudaGetErrorString(cudaGetLastError());
@@ -4105,7 +4126,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                     const int32_t* pskv_d = bm_pos_kv_ + (1 + d) * M * NKV;
                     if (!record_front_slots(chunk, bm_tok_ + M, st_d, ps_d, bm_Rin_acc_, states_acc, cs_, err, pskv_d)) return false;
                     if (!record_rest_slots(chunk, st_d, ps_d, states_acc, cs_, err, sl_win, sl_cap, d,
-                                           has_floor ? bm_floor_ : nullptr))
+                                           has_floor ? bm_floor_ : nullptr, want_prob))
                         return false;
                 }
             }
@@ -4162,7 +4183,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 }
                 if (n_cu > 0 && !record_front_slots(n_cu, bm_tok_, bm_step_, bm_pos_, bm_Rin_cu_, states_cu, cs_, err)) return false;
                 if (!record_front_slots(chunk, bm_tok_ + M, bm_step_ + M * 4, bm_pos_ + M * NH, bm_Rin_acc_, states_acc, cs_, err)) return false;
-                if (!record_rest_slots(chunk, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err, sl_win, sl_cap, 0)) return false;
+                if (!record_rest_slots(chunk, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err, sl_win, sl_cap, 0, nullptr, want_prob)) return false;
             } else {
                 if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
                     err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
@@ -4206,9 +4227,8 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
             for (int d = 0; d < n_drafts; ++d) {
                 const int32_t dd = ((volatile int32_t*) h_bm_out_)[d * M + i];
-                const float pp = ((volatile float*) h_bm_prob_)[d * M + i];
                 it.out_drafts[d] = dd;
-                if (it.out_prob != nullptr) it.out_prob[d] = pp;
+                if (it.out_prob != nullptr) it.out_prob[d] = ((volatile float*) h_bm_prob_)[d * M + i];
                 prefetch_slot_ple(i, dd);
             }
             for (int j = n_drafts; j < it.slot->max_t_ - 1; ++j) it.out_drafts[j] = 0;
