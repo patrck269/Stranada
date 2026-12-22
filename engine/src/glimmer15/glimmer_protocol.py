@@ -19,6 +19,24 @@ def function_name(tool):
     fail("expected a function with a valid, non-reserved name")
 
 
+def text_content(body):
+    """OpenAI content parts: join text parts in order. This model reads text only."""
+    if not isinstance(body, list):
+        return body
+    texts = []
+    for part in body:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "text" and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        elif kind in ("image_url", "input_image", "image", "input_audio", "audio", "file", "input_file"):
+            fail(f"this model id is text-only: '{kind}' content parts are not supported")
+        else:
+            fail("expected text content parts")
+    if not texts:
+        fail("expected nonempty content parts")
+    return "".join(texts)
+
+
 def history(messages):
     if not isinstance(messages, list) or not messages:
         fail("expected nonempty messages")
@@ -27,7 +45,7 @@ def history(messages):
         if not isinstance(m, dict) or m.get("role") not in (
                 "system", "developer", "user", "assistant", "tool"):
             fail("invalid message role")
-        role, body = m["role"], m.get("content")
+        role, body = m["role"], text_content(m.get("content"))
         out = dict(role=role, content=body)
         if role == "assistant":
             thought = m.get("reasoning_content") or m.get("reasoning")

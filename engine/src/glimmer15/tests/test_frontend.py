@@ -139,6 +139,18 @@ class FormatTest(unittest.TestCase):
             ch.feed(" to=user<|message|>visible" + tail)
             self.assertEqual(ch.finish()[0]["content"], "visible")
 
+    def test_text_parts_and_effort_aliases(self):
+        plain = [{"role": "user", "content": "one two"}]
+        parts = [{"role": "user", "content": [{"type": "text", "text": "one "},
+                                              {"type": "text", "text": "two"}]}]
+        self.assertEqual(self.fmt.encode(parts, "low"), self.fmt.encode(plain, "low"))
+        image = [{"role": "user", "content": [{"type": "text", "text": "see"},
+                                              {"type": "image_url", "image_url": {"url": "x"}}]}]
+        with self.assertRaisesRegex(ValueError, "text-only"):
+            self.fmt.encode(image, "low")
+        for alias, level in (("none", "low"), ("minimal", "low"), ("max", "xhigh")):
+            self.assertEqual(self.fmt.encode(plain, alias), self.fmt.encode(plain, level))
+
     def test_invalid_messages(self):
         for bad in [None, [], [{"role": "user", "content": []}], [{"role": "tool"}]]:
             with self.assertRaises(ValueError):

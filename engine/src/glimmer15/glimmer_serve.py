@@ -4,12 +4,15 @@ import argparse
 import json
 import os
 import re
+import select
+import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -18,8 +21,25 @@ from tokenizers.decoders import DecodeStream
 
 from glimmer_protocol import Channels, Policy, fail, history
 
-MODEL = "muse-glimmer"
+MODEL = os.environ.get("GLIMMER_MODEL_NAME") or "muse-glimmer"
 EFFORTS = ("low", "medium", "high", "xhigh")
+EFFORT_ALIASES = {"none": "low", "minimal": "low", "max": "xhigh"}
+SAMPLING = ("temperature", "top_k", "top_p", "min_p")
+# Accepted only at their neutral values; anything else is refused, never ignored.
+NEUTRAL = dict(presence_penalty=0, frequency_penalty=0, repetition_penalty=1)
+
+
+def default_sampling():
+    raw = os.environ.get("GLIMMER_DEFAULT_SAMPLING")
+    if not raw:
+        return {}
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or set(value) - set(SAMPLING) or
+            any(type(v) not in (int, float) for v in value.values()) or
+            type(value.get("top_k", 0)) is not int):
+        raise SystemExit("GLIMMER_DEFAULT_SAMPLING must be a JSON object with numeric "
+                         "temperature, top_p, min_p and integer top_k")
+    return value
 
 
 class ChatFormat:
@@ -35,6 +55,8 @@ class ChatFormat:
         self.template = env.from_string(source)
 
     def encode(self, messages, effort, date=None, policy=None):
+        if isinstance(effort, str):
+            effort = EFFORT_ALIASES.get(effort, effort)
         if effort not in EFFORTS:
             fail("unsupported reasoning_effort")
         policy = policy or Policy({})
@@ -63,6 +85,10 @@ class Runner:
     def __init__(self, args):
         self.args = args
         self.format = ChatFormat(args.model_dir)
+        self.defaults = default_sampling()
+        # One generation at a time; /health and /v1/models do not take it.
+        self.lock = threading.Lock()
+        self.log = open(args.log, "a", encoding="utf-8", buffering=1) if args.log else None
         cmd = [str(args.runner.resolve()), str(args.model_dir), "--serve-stdio",
                "--gpus", str(args.gpus), "--capacity", str(args.capacity)]
         for flag in ("cvec", "cvec_scale", "cvec_layers"):
@@ -70,7 +96,7 @@ class Runner:
             if value is not None:
                 cmd.extend(["--" + flag.replace("_", "-"), str(value)])
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     text=True, bufsize=1)
+                                     stderr=self.log, text=True, bufsize=1)
         try:
             if not self.read().get("ready"):
                 raise RuntimeError("runner failed to initialize")
@@ -92,14 +118,31 @@ class Runner:
             self.proc.kill()
             self.proc.wait()
         self.proc.stdout.close()
+        if self.log:
+            self.log.close()
 
-    def complete(self, request, send=None):
+    def note(self, text):
+        if self.log:
+            self.log.write(f"{datetime.now().isoformat(timespec='seconds')} {text}\n")
+
+    def complete(self, request, send=None, alive=lambda: True):
         if not isinstance(request, dict):
             fail("expected a JSON object")
-        if request.get("model", MODEL) != MODEL:
-            fail("unknown model")
-        if request.get("n", 1) != 1 or request.get("response_format"):
-            fail("expected one completion without response_format")
+        model = request.get("model")
+        if model is not None and not isinstance(model, str):
+            fail("model must be a string")
+        if request.get("n", 1) != 1:
+            fail("n must be 1")
+        fmt = request.get("response_format")
+        if fmt is not None and (not isinstance(fmt, dict) or fmt.get("type") != "text"):
+            fail("response_format must be {\"type\": \"text\"}: this server has no JSON or schema mode")
+        for key, neutral in NEUTRAL.items():
+            if request.get(key) is not None and request[key] != neutral:
+                fail(f"{key} is not supported (only {neutral})")
+        if request.get("logit_bias"):
+            fail("logit_bias is not supported")
+        if request.get("logprobs") or request.get("top_logprobs"):
+            fail("logprobs are not supported")
         stream = request.get("stream", False)
         opts = request.get("stream_options")
         if opts is None:
@@ -114,19 +157,27 @@ class Runner:
         if type(limit) is not int or not 1 <= limit <= 16384:
             fail("max_tokens must be an integer in [1,16384]")
         policy = Policy(request)
-        effort = request.get("reasoning_effort", self.args.reasoning_effort)
+        effort = request.get("reasoning_effort")
+        if effort is None:
+            effort = request.get("chat_template_kwargs", {}).get("reasoning_effort")
+        if effort is None:
+            effort = self.args.reasoning_effort
         ids = self.format.encode(request.get("messages"), effort, policy=policy)
         if len(ids) + limit + 16 > self.args.capacity:
             fail("prompt and output exceed capacity minus 16 reserved tokens")
-        params = {k: request[k] for k in ("temperature", "top_k", "top_p", "min_p", "seed")
-                  if request.get(k) is not None}
+        params = {k: request[k] for k in (*SAMPLING, "seed") if request.get(k) is not None}
+        for key, value in self.defaults.items():
+            params.setdefault(key, value)
         if "seed" in params and (type(params["seed"]) is not int or
                                  not -(2**63) <= params["seed"] < 2**64):
             fail("seed must be a 64-bit integer")
-        feedback = bool(policy.stops)
-        params.update(ids=ids, max_tokens=limit, stream=stream or feedback,
-                      feedback=feedback, reuse=request.get("prefix_cache", True))
-        meta = dict(id="chatcmpl-" + uuid.uuid4().hex, created=int(time.time()), model=MODEL)
+        temperature = params.get("temperature", 0)
+        sampled = type(temperature) in (int, float) and temperature > 0
+        # The runner waits for next/stop after every round, so stop strings
+        # and a vanished client end the generation within one round.
+        params.update(ids=ids, max_tokens=limit, stream=True, feedback=True,
+                      reuse=request.get("prefix_cache", True))
+        meta = dict(id="chatcmpl-" + uuid.uuid4().hex, created=int(time.time()), model=model or MODEL)
 
         def chunk(delta, finish=None):
             if stream:
@@ -135,29 +186,40 @@ class Runner:
 
         channels = Channels(policy, chunk)
         decoder = DecodeStream(skip_special_tokens=False)
+        if not alive():
+            raise ConnectionAbortedError("client left before generation")
         self.proc.stdin.write(json.dumps(params, allow_nan=False) + "\n")
         row = self.read()
         if "error" in row:
             fail(row["error"])
         # Always drain the current response on disconnect or malformed output.
         # A subsequent client must never consume the previous turn's IDs.
+        finish = "cancelled"
         try:
             chunk({"role": "assistant"})
             while "delta" in row:
                 text = "".join(decoder.step(self.format.tok, i) or "" for i in row["delta"])
                 channels.feed(text)
-                if feedback:
-                    self.proc.stdin.write("stop\n" if channels.stopped else "next\n")
+                if not channels.stopped and not alive():
+                    break
+                self.proc.stdin.write("stop\n" if channels.stopped else "next\n")
                 row = self.read()
+            if "delta" not in row:
+                message, finish = channels.finish()
+        except ValueError:
+            finish = "error"
+            raise
         finally:
             while "delta" in row and self.proc.poll() is None:
-                if feedback:
-                    self.proc.stdin.write("stop\n")
+                self.proc.stdin.write("stop\n")
                 row = self.read()
+            self.note(f"request prompt={len(ids)} cached={row.get('cached_tokens')} "
+                      f"completion={len(row.get('ids', ()))} tok_s={row.get('tok_s', 0):.1f} "
+                      f"mode={'sampled' if sampled else 'greedy'} finish={finish} "
+                      f"wall_s={row.get('wall_s', 0):.2f}")
+        if finish == "cancelled":
+            raise ConnectionAbortedError("client disconnected; generation cancelled")
         output = row.pop("ids")
-        if not params["stream"]:
-            channels.feed(self.format.tok.decode(output, skip_special_tokens=False))
-        message, finish = channels.finish()
         usage = dict(prompt_tokens=len(ids), completion_tokens=len(output),
                      total_tokens=len(ids) + len(output),
                      prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
@@ -176,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle(self):
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             # A client can leave while queued behind another completion.
             self.close_connection = True
 
@@ -194,6 +256,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def error(self, status, message):
         self.reply(status, {"error": {"message": message, "code": status}})
+
+    def alive(self):
+        # A closed client socket reads as EOF; pipelined bytes mean it is still there.
+        try:
+            ready, _, _ = select.select([self.connection], [], [], 0)
+            return not ready or self.connection.recv(1, socket.MSG_PEEK) != b""
+        except (OSError, ValueError):
+            return False
 
     def do_GET(self):
         if self.path == "/health":
@@ -227,10 +297,13 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
             if not 0 < size <= 1048576:
                 fail("expected 1 to 1048576 bytes")
-            result = self.server.runner.complete(json.loads(self.rfile.read(size)), event)
+            request = json.loads(self.rfile.read(size))
+            with self.server.runner.lock:
+                result = self.server.runner.complete(request, event, self.alive)
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
+            self.server.runner.note(f"rejected {exc}")
             if started:
                 event(dict(error=dict(message=str(exc), code=400)))
                 return event(None)
@@ -284,13 +357,15 @@ def main():
     parser.add_argument("--prompt")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18000)
+    parser.add_argument("--log", type=Path, default=os.environ.get("GLIMMER_LOG"),
+                        help="append runner stderr and one line per request (env GLIMMER_LOG)")
     args = parser.parse_args()
     runner = Runner(args)
     try:
         if args.command == "chat":
             chat(runner, args.prompt)
         else:
-            with HTTPServer((args.host, args.port), Handler) as server:
+            with ThreadingHTTPServer((args.host, args.port), Handler) as server:
                 server.runner = runner
                 print(f"Serving on {server.server_address}", file=sys.stderr, flush=True)
                 server.serve_forever()
