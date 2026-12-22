@@ -56,10 +56,17 @@ int main() {
         row[token(1)] = -0.f;
         upload();
         check(ambiguous(1), "signed zeros tie");
+        // Clear the earlier ties: with token(1) moved to the bottom, the rank 3/4 tie would sit at
+        // positions 2/3 and be (correctly) refused for n = 3.
+        row[token(4)] = -4 / 128.f;
+        row[token(512)] = -512 / 128.f;
         row[token(1)] = -std::numeric_limits<float>::max();
         row[token(0)] = std::numeric_limits<float>::max();
         upload();
         check(!ambiguous(3), "finite extreme logits remain selectable");
+        ncx::sample_candidates_cpu(row.data(), vocab, ids);
+        for (int i = 0; i < 3; ++i)
+            check(selector.result().ids[i] == ids[i] && selector.result().logits[i] == row[ids[i]], "extreme logits: GPU candidate parity");
         const float nan = std::numeric_limits<float>::quiet_NaN();
         for (float special : {nan, -nan, std::numeric_limits<float>::infinity()}) {
             row[token(vocab - 1)] = special;
