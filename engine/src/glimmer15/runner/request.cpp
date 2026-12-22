@@ -2,7 +2,9 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <numeric>
+#include <omp.h>
 
 namespace glimmer {
 bool parse_request(const std::string& line,int capacity,int vocab,
@@ -45,8 +47,11 @@ bool parse_request(const std::string& line,int capacity,int vocab,
 }
 
 // Input scores have already been rounded and soft-capped by the target.
+// Each call reuses the option's buffers; every result is bit-identical to
+// a plain sequential loop over IDs ordered by (score desc, ID asc).
 int Options::sample(const std::vector<float>& logits){
-    std::vector<int> ids(logits.size());
+    auto& ids=order;
+    ids.resize(logits.size());
     std::iota(ids.begin(),ids.end(),0);
     auto better=[&](int a,int b){
         return logits[a]==logits[b]?a<b:logits[a]>logits[b];
@@ -55,19 +60,52 @@ int Options::sample(const std::vector<float>& logits){
         std::nth_element(ids.begin(),ids.begin()+top_k,ids.end(),better);
         ids.resize(top_k);
     }
-    double peak=logits[*std::min_element(ids.begin(),ids.end(),better)];
+    // The best score's value; ties and the sign of zero cannot change it here.
+    float best=-INFINITY;
+    for(int i:ids)best=std::max(best,logits[i]);
+    double peak=best;
     if(min_p>0){
         double cutoff=peak+temperature*std::log(min_p);
         ids.erase(std::remove_if(ids.begin(),ids.end(),[&](int i){return logits[i]<cutoff;}),ids.end());
     }
-    if(top_p<1)std::sort(ids.begin(),ids.end(),better);
-    std::vector<double> cdf;
-    cdf.reserve(ids.size());
-    double total=0;
-    for(int i:ids){
-        total+=std::exp((logits[i]-peak)/temperature);
-        cdf.push_back(total);
+    if(top_p<1){
+        // Same strict order as better(): score descending (with -0 == +0), then ID.
+        keys.resize(ids.size());
+        for(size_t k=0;k<ids.size();k++){
+            float v=logits[ids[k]];
+            uint32_t b;std::memcpy(&b,&v,4);
+            if(v==0)b=0;
+            b=b&0x80000000u?~b:b|0x80000000u;
+            keys[k]=uint64_t(~b)<<32|uint32_t(ids[k]);
+        }
+        // Keys are unique, so this LSD radix sort gives std::sort's order.
+        spare.resize(keys.size());
+        std::vector<uint32_t> count(65537);
+        for(int shift=0;shift<64;shift+=16){
+            std::fill(count.begin(),count.end(),0);
+            for(auto key:keys)count[((key>>shift)&65535)+1]++;
+            if(*std::max_element(count.begin(),count.end())==keys.size())continue;
+            for(int i=0;i<65536;i++)count[i+1]+=count[i];
+            for(auto key:keys)spare[count[(key>>shift)&65535]++]=key;
+            keys.swap(spare);
+        }
+        for(size_t k=0;k<ids.size();k++)ids[k]=int(uint32_t(keys[k]));
     }
+    // Terms in parallel with scalar exp, then one ordered sum: the same
+    // doubles as a sequential loop, whatever the thread count.
+    int n=int(ids.size());
+    cdf.resize(n);
+    #pragma omp parallel if(n>=16384)
+    {
+        int t=omp_get_thread_num(),k=omp_get_num_threads();
+        int lo=int(int64_t(n)*t/k),hi=int(int64_t(n)*(t+1)/k);
+#ifdef _MSC_VER
+        #pragma loop(no_vector)
+#endif
+        for(int i=lo;i<hi;i++)cdf[i]=std::exp((logits[ids[i]]-peak)/temperature);
+    }
+    double total=0;
+    for(double& c:cdf)c=total+=c;
     auto end=std::lower_bound(cdf.begin(),cdf.end(),total*top_p);
     double draw=std::uniform_real_distribution<double>(0,*end)(rng);
     return ids[std::upper_bound(cdf.begin(),end,draw)-cdf.begin()];

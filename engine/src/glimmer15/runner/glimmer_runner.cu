@@ -111,6 +111,23 @@ __global__ void advance_serial(d::State *s,const int *target,d::RoundOutput *out
     s->committed_count=1;
     out->count=1;out->emitted_ids[0]=v;out->pos=s->pos;out->stop_flag=s->stopped;
 }
+// Sampled speculation. The host samples each verified row with the serial
+// sampler and writes {count, ids...}; commit exactly those rows.
+__global__ void advance_sampled(d::State *s,const int *pick,d::RoundOutput *out){
+    d::RoundOutput r{};
+    for(int i=0;i<pick[0];i++){
+        int v=pick[1+i];
+        r.emitted_ids[r.count++]=v;
+        s->anchor=v;
+        if(--s->remaining<=0||v==200001||v==200008)s->stopped=1;
+    }
+    s->committed_count=r.count;
+    s->commit_k=r.count-1;
+    s->pos+=r.count;
+    r.pos=s->pos;
+    r.stop_flag=s->stopped;
+    *out=r;
+}
 __device__ d::Candidate win(d::Candidate x,d::Candidate y){
     return (x.score>y.score||(x.score==y.score&&x.id<y.id))?x:y;
 }
@@ -257,6 +274,7 @@ struct Rank: t::Linear {
     d::State *state=nullptr;
     d::Cache *cache=nullptr;
     d::RoundOutput *out=nullptr,*host=nullptr;
+    int *proposed=nullptr,*chosen=nullptr,*picks=nullptr;  // pinned [M], pinned [M+1], device [M+1]
     B *concat;
     float *sum,*tmp,*logits;
     d::Candidate *hits;
@@ -264,7 +282,7 @@ struct Rank: t::Linear {
     size_t size;
     void *scratch;
     std::unique_ptr<t::Engine> engine;
-    std::unique_ptr<Graph> pre,early,tail,decode;
+    std::unique_ptr<Graph> pre,early,tail,decode,finish;
     void use(){CU(cudaSetDevice(id));}
     // External events are diagnostic only. Do not time throughput with them.
     bool profiling=false;
@@ -296,10 +314,12 @@ struct Rank: t::Linear {
             cerr<<"\n";
         }
     }
-    ~Rank(){cudaSetDevice(id);clear_trace();cudaStreamDestroy(stream);cudaFreeHost(host);}
+    ~Rank(){cudaSetDevice(id);clear_trace();cudaStreamDestroy(stream);cudaFreeHost(host);cudaFreeHost(proposed);cudaFreeHost(chosen);}
     Rank(Mesh& mesh,int i,const Weights& wt,const Weights& dr,int capacity):id(i),n(mesh.nr),na(mesh.na){
         use();CU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
         CU(cudaHostAlloc(&host,sizeof(*host),cudaHostAllocDefault));
+        CU(cudaHostAlloc(&proposed,d::M*sizeof(int),cudaHostAllocDefault));
+        CU(cudaHostAlloc(&chosen,(d::M+1)*sizeof(int),cudaHostAllocDefault));
         subgroup=env("GLIMMER_SG",8);split=env("GLIMMER_SPLIT",1);tile=env("GLIMMER_TILE",0);
         tune=env("GLIMMER_TUNE",1);canonical=env("GLIMMER_CANONICAL",1);blocks=env("GLIMMER_BLOCKS",8);rsag=env("GLIMMER_RSAG",0);
         fuse_sum=n>1&&mesh.all.direct()&&env("GLIMMER_SUM_NORM",1)&&!getenv("GLIMMER_STRICT_FP32");
@@ -373,7 +393,7 @@ struct Rank: t::Linear {
         logits=mem.alloc<float>(16*V/n);hits=mem.alloc<d::Candidate>(16);
         prompt=mem.alloc<int>(capacity);halves=mem.alloc<int>(batch*4);
         buf=mem.alloc<d::Scratch>(1);state=mem.alloc<d::State>(1);
-        cache=mem.alloc<d::Cache>(5);out=mem.alloc<d::RoundOutput>(1);
+        cache=mem.alloc<d::Cache>(5);out=mem.alloc<d::RoundOutput>(1);picks=mem.alloc<int>(d::M+1);
         size=(batch>128?132ULL:80ULL)<<20;
         scratch=mem.alloc<char>(size);
         CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
@@ -495,7 +515,8 @@ struct Rank: t::Linear {
             }
             mark("head");j.w[0]=head;j.base_id=id*head.l.n;
             if(m>=3){
-                if(teacher||save||(collect_logits&&head_rows))j.out=logits;
+                // Sampled requests read every verified row's soft-capped scores.
+                if(teacher||save||collect_logits)j.out=logits;
                 j.head=l::Head::greedy;j.top=reinterpret_cast<l::Hit*>(hits);
                 run(j,st);
             }else{
@@ -627,6 +648,25 @@ struct Rank: t::Linear {
         if(pad)trim_prefix<<<dim3(pad,5),256,0,stream>>>(state,cache,w.state,pad,with_draft);
         CU(cudaGetLastError());
     }
+    // Draft 16 rows and run the target over them without committing.
+    void propose_verify(){
+        if(proposal<0){
+            CU(d::append(model,ops,state,w.taps,cache,buf,stream));
+            CU(d::draft16(model,ops,state,cache,buf,stream));
+        }else{
+            d::Proposal plan{static_cast<float*>(scratch),dp==2?&draft_group:nullptr,
+                             bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
+            CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
+        }
+        mark("verify");
+        if(directed){
+            // Acceptance on a fixed trajectory. Every row that can be
+            // committed has the same input as the proposal. No LM head.
+            lookup<<<16,512,0,stream>>>(embedding,prompt,w.res,w.state);
+            skip_head=true;engine->shadow(16,stream);skip_head=false;
+            teacher_ids<<<1,16,0,stream>>>(state,prompt,buf->target);
+        }else CU(verify(this,state,buf->ids,buf->target,w.taps,stream));
+    }
     void round(bool serial){
         mark(serial?"verify":"draft");
         if(serial){
@@ -634,28 +674,28 @@ struct Rank: t::Linear {
             engine->shadow(1,stream);engine->commit(0,stream);
             advance_serial<<<1,1,0,stream>>>(state,buf->target,out);
         }else{
-            if(proposal<0){
-                CU(d::append(model,ops,state,w.taps,cache,buf,stream));
-                CU(d::draft16(model,ops,state,cache,buf,stream));
-            }else{
-                d::Proposal plan{static_cast<float*>(scratch),dp==2?&draft_group:nullptr,
-                                 bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
-                CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
-            }
-            mark("verify");
-            if(directed){
-                // Acceptance on a fixed trajectory. Every row that can be
-                // committed has the same input as the proposal. No LM head.
-                lookup<<<16,512,0,stream>>>(embedding,prompt,w.res,w.state);
-                skip_head=true;engine->shadow(16,stream);skip_head=false;
-                teacher_ids<<<1,16,0,stream>>>(state,prompt,buf->target);
-            }else CU(verify(this,state,buf->ids,buf->target,w.taps,stream));
+            propose_verify();
             d::commit(state,buf->ids,buf->target,out,stream);
             CU(publish(this,state,stream));
         }
         CU(cudaGetLastError());
         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
         mark("end");
+    }
+    // Sampled speculation, first graph: proposal, verify and the drafted IDs.
+    void sampled_verify(){
+        mark("draft");
+        propose_verify();
+        CU(cudaGetLastError());
+        CU(cudaMemcpyAsync(proposed,buf->ids,d::M*sizeof(int),cudaMemcpyDeviceToHost,stream));
+        mark("end");
+    }
+    // Second graph: commit the host's picks, already copied to picks.
+    void sampled_commit(){
+        advance_sampled<<<1,1,0,stream>>>(state,picks,out);
+        CU(publish(this,state,stream));
+        CU(cudaGetLastError());
+        CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
     }
     void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0){
         use();
@@ -681,7 +721,7 @@ struct Rank: t::Linear {
         if(save)CU(cudaMemset(cache,0,5*sizeof(d::Cache)));
         CU(cudaMemcpy(prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
         CU(cudaDeviceSynchronize());
-        pre.reset();early.reset();tail.reset();decode.reset();clear_trace();
+        pre.reset();early.reset();tail.reset();decode.reset();finish.reset();clear_trace();
     }
     template<class Fn> void capture(std::unique_ptr<Graph>& g,Fn fn){
         use();g=std::make_unique<Graph>();
@@ -817,6 +857,9 @@ struct Session {
         if(getenv("GLIMMER_TEACHER"))return force(test);
         require(!env("GLIMMER_PROFILE",0)||!env("GLIMMER_PP_PROFILE",0),"select one profiler");
         bool serial=test.mode=="serial",graph=test.mode!="eager";
+        // Sampled requests on the drafted graph: sample each verified row exactly as serial would.
+        bool spec=sampling&&!serial;
+        require(!spec||graph,"sampled speculation needs graph mode");
         int p=int(test.ids.size())-(directed?test.tokens:0),batch=ranks[0]->batch;
         if(!directed)batch=std::min(batch,test.width?test.width:env("GLIMMER_PP_LIMIT",batch));
         if(!test.pp_method.empty())each([&](Rank& r){
@@ -856,7 +899,10 @@ struct Session {
             r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
             r.clear_trace();
             r.profiling=env("GLIMMER_PROFILE",0)>(r.id?1:0);
-            r.capture(r.decode,[&]{r.round(serial);});
+            if(spec){
+                r.capture(r.decode,[&]{r.sampled_verify();});
+                r.capture(r.finish,[&]{r.sampled_commit();});
+            }else r.capture(r.decode,[&]{r.round(serial);});
             r.profiling=false;
         };
         each([&](Rank& r){
@@ -933,14 +979,17 @@ struct Session {
             f.close();require(f.good(),"prefill output");
         }
         vector<float> scores;
-        auto select=[&](int row,int greedy_id){
-            if(!sampling&&!(audit&&scores.empty()))return greedy_id;
+        auto gather=[&](int row){
             scores.resize(V);
             each([&](Rank& r){
                 int width=V/r.n;
                 CU(cudaMemcpy(scores.data()+r.id*width,r.logits+row*width,
                               width*sizeof(float),cudaMemcpyDeviceToHost));
             });
+        };
+        auto select=[&](int row,int greedy_id){
+            if(!sampling&&!(audit&&scores.empty()))return greedy_id;
+            gather(row);
             if(audit&&!sampling){
                 std::ofstream f(audit,std::ios::binary|std::ios::app);
                 f.write(reinterpret_cast<char*>(scores.data()),V*sizeof(float));
@@ -975,6 +1024,29 @@ struct Session {
             }
             each([&](Rank& r){if(graph)CU(r.decode->replay(r.stream));else r.round(false);});
             sync();
+            if(spec){
+                // Row i scores the token after anchor and drafts 1..i. Sample
+                // rows in order, one draw each, while the sample equals the
+                // draft. Stop at EOS or the output budget like the serial loop.
+                const int* draft=ranks[0]->proposed;
+                for(auto& r:ranks)require(std::equal(draft,draft+d::M,r->proposed),"TP draft mismatch");
+                int room=test.tokens-int(ids.size()),count=0;
+                int picked[d::M];
+                while(true){
+                    gather(count);
+                    int v=picked[count++]=options->sample(scores);
+                    if(v==200001||v==200008||count==room||count==d::M||v!=draft[count])break;
+                }
+                each([&](Rank& r){
+                    r.chosen[0]=count;
+                    std::copy(picked,picked+count,r.chosen+1);
+                    CU(cudaMemcpyAsync(r.picks,r.chosen,(count+1)*sizeof(int),cudaMemcpyHostToDevice,r.stream));
+                    CU(r.finish->replay(r.stream));
+                });
+                sync();
+                auto& a=*ranks[0]->host;
+                require(a.count==count&&std::equal(picked,picked+count,a.emitted_ids),"sampled commit mismatch");
+            }
             if(!rounds&&!path.empty()&&!serial&&!env("GLIMMER_PP_NO_KV",0)){
                 for(auto& r:ranks){
                     r->use();
@@ -996,7 +1068,7 @@ struct Session {
                 require(a.count>0&&a.count<=16&&a.count==b.count&&a.pos==b.pos&&
                        std::equal(a.emitted_ids,a.emitted_ids+a.count,b.emitted_ids),"TP result mismatch");
             }
-            if(sampling)a.emitted_ids[0]=select(0,a.emitted_ids[0]);
+            if(sampling&&!spec)a.emitted_ids[0]=select(0,a.emitted_ids[0]);
             ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
             proceed=emit(a.emitted_ids,a.count);
             ++rounds;if(!sampling&&a.stop_flag)break;
@@ -1092,7 +1164,9 @@ int main(int argc,char** argv){
                     cout<<"{\"error\":\"invalid ids, output budget, capacity or sampling options\"}"<<std::endl;
                     continue;
                 }
-                if(options.temperature>0)request.mode="serial";
+                // GLIMMER_SAMPLED_SPEC=1 keeps sampled requests on the drafted graph.
+                // It reproduces the serial path exactly; verified on one GPU only.
+                if(options.temperature>0&&!(devices==1&&env("GLIMMER_SAMPLED_SPEC",0)))request.mode="serial";
                 session.run(request,&options);
             }
             return 0;

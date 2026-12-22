@@ -72,6 +72,12 @@ The following JSON fields are optional.
   soft-capped vocabulary across ranks. Filters are `top_k` (0 to vocabulary
   size), `min_p` (0 to 1), `top_p` (greater than 0 through 1), in that order.
   `seed` sets a per-request integer RNG seed.
+- With `GLIMMER_SAMPLED_SPEC=1` in the runner's environment (single GPU
+  only), sampled requests stay on the DFlash-2 graph. The host samples
+  each verified row in order with the same sampler and RNG and accepts
+  drafted tokens while they equal the sample. The first mismatch, an
+  end token or the output limit ends the round. For a given seed the IDs
+  equal the serial path's.
 - `stream:true` sends a `{"delta":[...]}` line after the first token and
   each decode round, followed by the normal final record with all IDs.
   With `feedback:true` the runner waits for a line containing `next` or

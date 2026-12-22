@@ -11,6 +11,10 @@ struct Options {
     int top_k=0;
     std::mt19937_64 rng;
     int sample(const std::vector<float>& logits);
+private:
+    std::vector<int> order;
+    std::vector<uint64_t> keys,spare;
+    std::vector<double> cdf;
 };
 bool parse_request(const std::string& line,int capacity,int vocab,
                    std::vector<int>& ids,int& tokens,Options* options=nullptr);
