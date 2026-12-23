@@ -28,6 +28,7 @@ EFFORT_ALIASES = {"none": "low", "minimal": "low", "max": "xhigh"}
 SAMPLING = ("temperature", "top_k", "top_p", "min_p")
 # Accepted only at their neutral values; anything else is refused, never ignored.
 NEUTRAL = dict(presence_penalty=0, frequency_penalty=0, repetition_penalty=1)
+MAX_OUTPUT = 16384  # runner/request.cpp rejects a larger budget
 
 
 def default_sampling():
@@ -164,8 +165,8 @@ class Runner:
         if stream and send is None:
             fail("stream requires an event sink")
         limit = request.get("max_completion_tokens", request.get("max_tokens", self.args.max_tokens))
-        if type(limit) is not int or not 1 <= limit <= 16384:
-            fail("max_tokens must be an integer in [1,16384]")
+        if type(limit) is not int or limit < 1:
+            fail("max_tokens must be a positive integer")
         policy = Policy(request)
         effort = request.get("reasoning_effort")
         if effort is None:
@@ -181,8 +182,10 @@ class Runner:
                 from glimmer_vision import Vision
                 self.vision = Vision(self.args.model_dir, self.args.vision_device)
             ids, images = self.vision.prepare(ids, urls, self.format.tok)
-        if len(ids) + limit + 16 > self.args.capacity:
-            fail("prompt and output exceed capacity minus 16 reserved tokens")
+        # A client's budget is an upper bound: serve what the runner and the context can hold.
+        limit = min(limit, MAX_OUTPUT, self.args.capacity - len(ids) - 16)
+        if limit < 1:
+            fail("prompt exceeds capacity minus 16 reserved tokens")
         params = {k: request[k] for k in (*SAMPLING, "seed") if request.get(k) is not None}
         for key, value in self.defaults.items():
             params.setdefault(key, value)
