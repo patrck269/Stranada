@@ -47,11 +47,20 @@ go to stderr. Send a line containing `QUIT` between requests or close stdin to r
 
 Use 1 to 16384 output tokens. Input length plus the output budget plus
 16 speculative slots must fit the configured capacity. Use `--capacity`
-or `--max-context` (32 to 262144, default 12288). Above 32768 the runner uses
+or `--max-context` (32 to 1048576, default 12288). Above 32768 the runner uses
 the tiled global attention fallback and checks free VRAM on each device
 before allocating the split workspace. If startup fails, choose a smaller
 capacity. A single RTX 3090 ran a 36864-token input at capacity 65536.
 This checks allocation and execution, not long-context answer quality.
+At capacity 524288 with `GLIMMER_PREFILL=128 GLIMMER_CHUNK=1024` an RTX 3090
+recalled three codes from the start of 207083-token and 414283-token prompts
+(prefill 248 s and 756 s); longer prompts are untested.
+
+The image encoder keeps its weights on the GPU in their stored 4-bit and 8-bit
+form and expands one matrix at a time: about 3.0 GiB held after a 4096-token
+image, with the same output bytes as expanded weights. `--vision-preload` loads
+it at startup and keeps its working memory, so a later image cannot find the
+card full.
 
 On one rank with the default 512-row prefill and 256-token chunks, global KV
 uses 4160 bytes per capacity slot (13 layers, two heads, K and V, 80 bytes

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import sys
 import time
 
@@ -11,6 +12,9 @@ PATCH = 200092
 MAX_BYTES = 8 << 20
 MAX_PIXELS = 16_000_000
 MIME = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
+MLP_ROWS = 4096
+# GPU tower as held after a 4096-token image: 3.0 GiB (packed weights 1.6, working memory 1.3, CUDA context) and margin.
+GPU_BYTES = 3328 << 20
 
 
 def open_image(url):
@@ -67,11 +71,35 @@ def patchify(image, grid):
     return patches.reshape(h * w, -1).repeat(1, 2)
 
 
+def expand(raw, scale, low):
+    import torch
+    # Linear groups are along K. Q/K rows already use half-split RoPE.
+    if low is not None:
+        raw = torch.stack((raw & 15, raw >> 4), -1)
+    raw = raw.view(raw.shape[0], -1, 32).float()
+    raw.mul_(scale.float().unsqueeze(-1))
+    if low is not None:
+        raw.add_(low.float().unsqueeze(-1))
+    return raw.flatten(1).bfloat16()
+
+
+class Packed(dict):
+    """GPU weights stay in the stored 4-bit and 8-bit form; a lookup expands that one matrix."""
+
+    def __getitem__(self, key):
+        value = dict.__getitem__(self, key)
+        return expand(*value) if isinstance(value, tuple) else value
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+
 def weights(root, device):
     import torch
     from safetensors import safe_open
-    result = {}
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    packed = device == "cuda"
+    result = Packed() if packed else {}
+    dtype = torch.bfloat16 if packed else torch.float32
     with safe_open(root / "model-00004-of-00004.safetensors", framework="pt") as file:
         keys = set(file.keys())
         for key in sorted(keys):
@@ -81,14 +109,12 @@ def weights(root, device):
             name = key.removeprefix("model.").removesuffix("_packed")
             scale = "model." + name + "_scale"
             if scale in keys:
-                # Linear groups are along K. Q/K rows already use half-split RoPE.
-                if key.endswith("_packed"):
-                    value = torch.stack((value & 15, value >> 4), -1)
-                value = value.view(value.shape[0], -1, 32).float()
-                value.mul_(file.get_tensor(scale).float().unsqueeze(-1))
-                if key.endswith("_packed"):
-                    value.add_(file.get_tensor("model." + name + "_min").float().unsqueeze(-1))
-                value = value.flatten(1).bfloat16()
+                low = file.get_tensor("model." + name + "_min") if key.endswith("_packed") else None
+                parts = (value, file.get_tensor(scale), low)
+                if packed:
+                    result[name] = tuple(None if p is None else p.to(device) for p in parts)
+                    continue
+                value = expand(*parts)
             result[name] = value.to(device=device, dtype=dtype)
     return result
 
@@ -148,6 +174,13 @@ def encode(patches, grid, tensors, config):
         a, b = x.float().chunk(2, -1)
         return (x.float() * cos + torch.cat((-b, a), -1) * sin).to(x.dtype)
 
+    def mlp(x, layer):
+        w1, b1 = tensors[layer + "fc1.weight"], tensors.get(layer + "fc1.bias")
+        w2, b2 = tensors[layer + "fc2.weight"], tensors.get(layer + "fc2.bias")
+        # Row blocks bound the 8960-wide activation on the GPU; the values match one pass.
+        rows = MLP_ROWS if x.is_cuda else len(x)
+        return torch.cat([F.linear(F.gelu(F.linear(part, w1, b1)), w2, b2) for part in x.split(rows)])
+
     x = linear(patches.to(table), "vision_tower.patch_embedder.patch_embedding")
     x = norm(x + pos, "vision_tower.ln_pre")[order]
     for i, kind in enumerate(cfg["layer_types"]):
@@ -160,9 +193,8 @@ def encode(patches, grid, tensors, config):
         parts = [F.scaled_dot_product_attention(*group, scale=dim ** -0.5).transpose(1, 2)
                  for group in zip(*groups)]
         x = x + linear(torch.cat(parts, 1).reshape(len(x), -1), layer + "attn.proj")
-        z = F.gelu(linear(norm(x, layer + "norm2"), layer + "mlp.fc1"))
-        x = x + linear(z, layer + "mlp.fc2")
         del z, groups, parts, q, k, v
+        x = x + mlp(norm(x, layer + "norm2"), layer + "mlp.")
 
     x = norm(x[order.argsort()], "vision_tower.ln_post")
     # Interleave four neighbours inside each channel, not four channel blocks.
@@ -181,6 +213,7 @@ class Vision:
         self.placement = placement
         self.device = None
         self.tensors = None
+        self.reserve = False
         self.cache = {}
         self.config = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
         proc = json.loads((self.root / "processor_config.json").read_text(encoding="utf-8"))["image_processor"]
@@ -209,6 +242,15 @@ class Vision:
             expanded.extend([start] + [PATCH] * count + [end])
         return expanded, images
 
+    def warm(self):
+        """Load the tower and run one largest image, so its memory is held before the context fills."""
+        from PIL import Image
+        side = math.isqrt(self.limit)
+        self.reserve = True
+        stats = self.features([(b"", Image.new("RGB", (side * 28, side * 28)), (side, side))])[1]
+        self.cache = {}
+        return stats
+
     def _run(self, images, device):
         import torch
         if self.tensors is None:
@@ -231,6 +273,8 @@ class Vision:
 
     def features(self, images):
         started = time.perf_counter()
+        # The runner wants eager CUDA modules; here they would only hold 0.75 GiB this process never uses.
+        os.environ["CUDA_MODULE_LOADING"] = "LAZY"
         try:
             import torch
             import torchvision
@@ -243,12 +287,11 @@ class Vision:
                 device = "cpu"
                 if self.placement != "cpu" and torch.cuda.is_available():
                     # Check *after* target, draft, KV and the CUDA context are live.
-                    # BF16 weights plus room for the largest image, graphs and transfer.
                     try:
                         free = torch.cuda.mem_get_info()[0]
                     except torch.cuda.OutOfMemoryError:
                         free = 0
-                    if self.placement == "gpu" or free >= 3840000000 + (2304 << 20):
+                    if self.placement == "gpu" or free >= GPU_BYTES:
                         device = "cuda"
                 if device == "cpu" and self.placement == "gpu":
                     raise RuntimeError("GPU vision requested but CUDA is unavailable")
@@ -264,7 +307,7 @@ class Vision:
                 torch.cuda.empty_cache()
                 print("Vision: retrying on CPU with the same patch budget", file=sys.stderr)
                 data, hits = self._run(images, "cpu")
-            if self.device == "cuda":
+            if self.device == "cuda" and not self.reserve:
                 torch.cuda.empty_cache()
         return data, dict(vision_device="gpu" if self.device == "cuda" else "cpu",
                           vision_ms=(time.perf_counter() - started) * 1000,

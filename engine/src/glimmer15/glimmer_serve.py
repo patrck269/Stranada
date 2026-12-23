@@ -175,8 +175,9 @@ class Runner:
             effort = self.args.reasoning_effort
         urls = []
         ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls)
-        if not urls and body_size > 1048576:
-            fail("expected 1 to 1048576 bytes")
+        # The runner's own line limit: 16 bytes per context slot.
+        if not urls and body_size > max(1 << 20, self.args.capacity * 16):
+            fail("text request too large for this context")
         if urls:
             if self.vision is None:
                 from glimmer_vision import Vision
@@ -386,6 +387,8 @@ def main():
     parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner.exe" if os.name == "nt" else "build/glimmer_runner"))
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"), default="auto")
+    parser.add_argument("--vision-preload", action="store_true",
+                        help="load the image encoder at startup and keep its working memory")
     parser.add_argument("--capacity", "--max-context", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
@@ -401,6 +404,10 @@ def main():
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     runner = Runner(args)
     try:
+        if args.vision_preload:
+            from glimmer_vision import Vision
+            runner.vision = Vision(args.model_dir, args.vision_device)
+            print(f"Vision preloaded: {runner.vision.warm()}", file=sys.stderr, flush=True)
         if args.command == "chat":
             chat(runner, args.prompt)
         else:
