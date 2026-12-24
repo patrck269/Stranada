@@ -78,10 +78,11 @@ __global__ void lookup(l::Weight w,const int *ids,B *out,const t::State *from,bo
     for(int j=0;j<13;++j)out[r*H+512*j+threadIdx.x]=B(float(v[j])*inv);
 }
 // lookup skips negative IDs. Do not apply the text embedding norm again.
+// image holds only the current chunk, indexed by its row in that chunk.
 __global__ void scatter_image(const int* ids,const t::State* state,const B* image,B* out){
     int row=blockIdx.x, token=ids[state->pos+row];
     if(token>=0)return;
-    for(int i=threadIdx.x;i<H;i+=blockDim.x)out[row*H+i]=image[(-1-token)*H+i];
+    for(int i=threadIdx.x;i<H;i+=blockDim.x)out[row*H+i]=image[row*H+i];
 }
 __global__ void unpack(B *src,B *a,B *b,B *v,B *gate,int n,int k){
     int i=blockIdx.x*256+threadIdx.x,r=blockIdx.y;
@@ -904,17 +905,32 @@ struct Session {
         if(directed)input.resize(input.size()+16,200018);
         cerr<<"case "<<test.topology<<" "<<test.mode<<" "<<test.precision<<" "<<test.wire<<" "<<test.path<<" p="<<p<<"\n";
         double origin=now();
+        bool images=resident&&options->image_rows&&
+            std::any_of(input.begin()+cached,input.end(),[](int id){return id<0;});
         each([&](Rank& r){
             r.collect_logits=sampling||audit;
             r.reset(input,test.tokens,test.precision,test.wire,cached);
             r.image_mem.reset();
             r.image=nullptr;
-            if(resident&&options->image_rows){
+            if(images){
                 r.image_mem=std::make_unique<Arena>();
-                r.image=r.image_mem->alloc<B>(options->image.size());
-                CU(cudaMemcpy(r.image,options->image.data(),options->image.size()*2,cudaMemcpyHostToDevice));
+                r.image=r.image_mem->alloc<B>(size_t(batch)*H);
             }
         });
+        // The rows stay in host memory; upload the ones the next chunk reads.
+        // On the rank's stream: ordered after the previous chunk's reads and before this one's.
+        auto load_images=[&](int start,int rows){
+            if(!images)return;
+            for(int i=start;i<start+rows;){
+                if(input[i]>=0){++i;continue;}
+                int first=i;
+                while(i<start+rows&&input[i]<0)++i;
+                each([&](Rank& r){
+                    CU(cudaMemcpyAsync(r.image+size_t(first-start)*H,options->image.data()+size_t(-1-input[first])*H,
+                                       size_t(i-first)*H*2,cudaMemcpyHostToDevice,r.stream));
+                });
+            }
+        };
         // Compile only the partitions reachable in the current interval.
         // Shrinking the grid does not change split boundaries or cache indices.
         int limit=ranks[0]->cfg.bucket;
@@ -964,6 +980,7 @@ struct Session {
             saved=end;
         };
         for(int i=0;i<chunks+tail;i++){
+            load_images(cached+std::min(i,chunks)*batch+std::max(0,i-chunks)*16,i<chunks?batch:16);
             each([&](Rank& r){CU((i<early?r.early:i<chunks?r.pre:r.tail)->replay(r.stream));});
             capture_taps();
             int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
@@ -971,6 +988,7 @@ struct Session {
             if(i==0||i%8==7){sync();if(!i)mesh.verify();}
         }
         sync();
+        load_images(p-last,last);
         each([&](Rank& r){
             r.profiling=!r.id&&env("GLIMMER_PP_PROFILE",0);
             r.mark("verify");r.prefill(last+pad,true,resident||!serial,pad);

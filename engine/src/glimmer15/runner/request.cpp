@@ -29,7 +29,7 @@ bool parse_request(const std::string& line,int capacity,int vocab,
             if(key=="stream" && v.is_boolean())o.stream=v;
             else if(key=="feedback" && v.is_boolean())o.feedback=v;
             else if(key=="reuse" && v.is_boolean())o.reuse=v;
-            else if(key=="image_rows" && v.is_number_unsigned() && v.get<uint64_t>()<=8192)o.image_rows=v;
+            else if(key=="image_rows" && v.is_number_unsigned() && v.get<uint64_t>()<=65536)o.image_rows=v;
             else if(key=="temperature" && v.is_number() && v>=0 && v<=2)o.temperature=v;
             else if(key=="top_p" && v.is_number() && v>0 && v<=1)o.top_p=v;
             else if(key=="min_p" && v.is_number() && v>=0 && v<=1)o.min_p=v;

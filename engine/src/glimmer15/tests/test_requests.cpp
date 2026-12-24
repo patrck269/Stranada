@@ -24,7 +24,7 @@ int main() try {
     if(!glimmer::parse_request(R"({"ids":[3,200092,200092],"image_rows":2,"max_tokens":1})",
                                32,202048,ids,tokens,&options) || ids!=std::vector<int>{3,-1,-2})
         throw std::runtime_error("image row indexing");
-    for(auto rows:{"2","0.5","-1","8193"})
+    for(auto rows:{"2","0.5","-1","65537"})
         if(glimmer::parse_request(std::string(R"({"ids":[200092],"max_tokens":1,"image_rows":)")+rows+"}",
                                   32,202048,ids,tokens,&options))
             throw std::runtime_error("invalid image rows accepted");

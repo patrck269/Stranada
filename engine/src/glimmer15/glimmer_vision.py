@@ -11,6 +11,9 @@ import time
 PATCH = 200092
 MAX_BYTES = 8 << 20
 MAX_PIXELS = 16_000_000
+# Per request, over every image in the history. Rows stay in host memory (13 KiB each).
+MAX_ROWS = 65536  # runner/request.cpp rejects more
+MAX_TOTAL_PIXELS = 256_000_000
 MIME = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
 MLP_ROWS = 4096
 # GPU tower as held after a 4096-token image: 3.0 GiB (packed weights 1.6, working memory 1.3, CUDA context) and margin.
@@ -236,8 +239,8 @@ class Vision:
             count = grid[0] * grid[1]
             total += count
             pixels += image.height * image.width
-            if total > 8192 or pixels > 32_000_000:
-                raise ValueError("images exceed 8192 tokens or 32 MP per request")
+            if total > MAX_ROWS or pixels > MAX_TOTAL_PIXELS:
+                raise ValueError(f"images exceed {MAX_ROWS} tokens or {MAX_TOTAL_PIXELS // 10**6} MP per request")
             images.append((key, image, grid))
             expanded.extend([start] + [PATCH] * count + [end])
         return expanded, images

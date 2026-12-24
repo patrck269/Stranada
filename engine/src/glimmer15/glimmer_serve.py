@@ -333,8 +333,8 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
             if size <= 0:
                 fail("expected 1 to 1048576 bytes")
-            if size > 16 << 20:
-                fail("expected a request up to 16 MiB")
+            if size > 128 << 20:
+                fail("expected a request up to 128 MiB")
             request = json.loads(self.rfile.read(size))
             with self.server.runner.lock:
                 result = self.server.runner.complete(request, event, self.alive, body_size=size)

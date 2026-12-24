@@ -123,12 +123,13 @@ end tokens, and runs the packed 50-layer vision tower, adapter, projection and
 perception RMS norm on demand. The CPU path computes in FP32 with BF16-rounded
 weights. The GPU path uses BF16. Both send normalized BF16 rows to the runner.
 
-For a direct stdio client include `image_rows` from 1 to 8192. The prompt
+For a direct stdio client include `image_rows` from 1 to 65536. The prompt
 must contain exactly that many patch IDs (200092). Wait for the runner's
 `{"image_bytes":N}` line, then write exactly N bytes with no delimiter:
 6656 little-endian BF16 values per row, in prompt order. Do not send binary
-data on a validation error. Each rank scatters those rows before target
-prefill. The prefix match compares the row bytes as well as token IDs.
+data on a validation error. The rows stay in host memory; each rank uploads
+the ones in the current prefill chunk and scatters them before the target.
+The prefix match compares the row bytes as well as token IDs.
 The frontend also keeps one image batch in host memory; `prefix_cache: false`
 disables KV reuse, not reuse of these independent image features.
 

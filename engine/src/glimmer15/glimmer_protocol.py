@@ -33,8 +33,9 @@ def message_content(body, role, images):
             source = part.get("image_url")
             if not isinstance(source, dict) or not isinstance(source.get("url"), str):
                 fail("expected image_url.url")
-            if len(images) >= 8:
-                fail("expected at most eight images")
+            # A chat resends every earlier image; the token and pixel limits bound the cost.
+            if len(images) >= 256:
+                fail("expected at most 256 images")
             images.append(source["url"])
             parts.append(dict(type="image_url"))
             has_image = True
