@@ -183,10 +183,25 @@ __global__ void fold_shards(const float *xs,B *out,int count,int ranks,bool narr
 }
 Control control;
 struct Arena {
+    // The driver rounds every allocation up to 2 MiB, which hundreds of small
+    // arrays turn into hundreds of MiB. Pack them while `block` is set, and
+    // fill what is left of the blocks later.
+    struct Block { char *base; size_t used,size; };
     vector<void*> ptr;
-    size_t bytes=0;
+    vector<Block> blocks;
+    size_t block=0,bytes=0;
+    void *take(size_t n){
+        n=(n+511)/512*512;
+        for(auto& b:blocks)if(b.size-b.used>=n){
+            void *q=b.base+b.used;b.used+=n;
+            return q;
+        }
+        void *q=nullptr;CU(cudaMalloc(&q,std::max(n,block)));ptr.push_back(q);
+        if(block>n)blocks.push_back({static_cast<char*>(q),n,block});
+        return q;
+    }
     template<class T> T *alloc(size_t n,const T *src=nullptr){
-        T *q=nullptr;CU(cudaMalloc(&q,n*sizeof(T)));ptr.push_back(q);
+        T *q=static_cast<T*>(take(n*sizeof(T)));
         if(src)CU(cudaMemcpy(q,src,n*sizeof(T),cudaMemcpyHostToDevice));
         bytes+=n*sizeof(T);return q;
     }
@@ -412,6 +427,7 @@ struct Rank: t::Linear {
         }
         cfg.heads=32/na;cfg.ffn=ff;cfg.phase=(id*ff)%256;
         allocation=cfg.bucket=capacity;cfg.chunk=env("GLIMMER_CHUNK",256);
+        mem.block=256ULL<<20;   // for the weights
         embedding=mem.weight(wt.matrices().at("model.language_model.embed_tokens"));
         head=mem.weight(wt.matrices().at("lm_head"),{id*(V/n),V/n,0,H});
         cfg.final=mem.tensor(wt,"model.language_model.norm.weight");
@@ -451,6 +467,7 @@ struct Rank: t::Linear {
         scratch=mem.alloc<char>(size);
         CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
         init_draft(dr);
+        mem.block=0;
         require(cfg.chunk==128||cfg.chunk==256||cfg.chunk==512||cfg.chunk==1024,"attention chunk");
         // Global attention over a long context takes the rows of a 128-row
         // block in turns, so its split workspace covers only 32 of them.
