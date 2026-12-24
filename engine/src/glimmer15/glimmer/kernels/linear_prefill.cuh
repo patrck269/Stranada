@@ -1,16 +1,16 @@
 // M64 x N64 or single-warp M32 x N32 CTA. Keep B in its
 // on-disk N8/K32 order and reuse each dequantized fragment twice.
 // Interleave gate/up tiles in shared memory for the paired epilogue.
-template<bool I,int R> struct PrefillStage {
+template<bool I,int R,int N=R> struct PrefillStage {
     alignas(16) U a[R*(I?16:32)];
-    alignas(16) U b[R/8][64];
+    alignas(16) U b[N/8][64];
 };
 template<bool I> D int avec64(int r,int v){
     return I?4*r+(v^((r/2)&3)):8*r+(v^(r&7));
 }
-template<bool I,int R> D void fetch64(PrefillStage<I,R>& s,const Job& j,Weight w,int base,int col){
+template<bool I,int R,int N> D void fetch64(PrefillStage<I,R,N>& s,const Job& j,Weight w,int base,int col){
     constexpr int V=I?4:8;
-    constexpr int Threads=R==64?128:32;
+    constexpr int Threads=R*N/32;
     int t=threadIdx.x;
     #pragma unroll
     for(int i=0;i<R*V;i+=Threads){
@@ -21,7 +21,7 @@ template<bool I,int R> D void fetch64(PrefillStage<I,R>& s,const Job& j,Weight w
         else copy16(dst,j.x+x+8*v,true);
     }
     #pragma unroll
-    for(int v=t;v<R*2;v+=Threads){
+    for(int v=t;v<N*2;v+=Threads){
         int tile=base+(j.swiglu?v/32:v/16);
         auto b=(j.swiglu&&(v&16))?j.w[1].codes:w.codes;
         bool ok=tile<w.l.tiles();
@@ -147,14 +147,15 @@ __global__ void prefill(Plan p){
     }
 }
 
-// Aligned gs256 path. Each CTA owns a complete M64 x N64 output tile.
+// Aligned gs256 path. Each CTA owns a complete M64 x N64 output tile, or
+// M32 x N64 with half the warps for two 16-row decode blocks.
 // Four K64 buffers leave one free while three copy groups are in flight.
 // No split scratch and only one barrier per K64. For K4992 pad just
 // the schedule, not the operands: the missing half group has no copies
 // and no MMAs. Empty commits preserve the wait_group distance.
-template<bool Pair,bool Edge=false,bool Partition=false>
+template<bool Pair,bool Edge=false,bool Partition=false,int Rows=64>
 __global__ void aligned_prefill(Plan p){
-    __shared__ PrefillStage<true,64> pipe[4];
+    __shared__ PrefillStage<true,Rows,64> pipe[4];
     const auto& job=p.job;
     int block=blockIdx.x,wi=p.select(block);
     auto w=job.w[wi];
@@ -174,7 +175,7 @@ __global__ void aligned_prefill(Plan p){
     }
     int warp=threadIdx.x/32,l=threadIdx.x%32,r=l/4,t=l%4;
     int base=block*(Pair?4:8),local=base+(warp%2)*(Pair?2:4);
-    int row=32*(warp/2),m0=blockIdx.z*64+row+r;
+    int row=32*(warp/2),m0=blockIdx.z*Rows+row+r;
     float acc[2][4][4]={};
     #pragma unroll
     for(int i=0;i<2;++i){

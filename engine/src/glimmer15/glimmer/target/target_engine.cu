@@ -22,7 +22,7 @@ __global__ void advance(State *s,int k,const int *ptr,bool discard) {
     s->pending=0;
 }
 void begin(State *s,int m,int cap,cudaStream_t stream) {
-    if(m<1 || (m>16&&m!=64&&m!=128&&m!=256&&m!=512) || cap<m || cap>1048576) throw std::invalid_argument("shadow geometry");
+    if(m<1 || (m>16&&m!=32&&m!=64&&m!=128&&m!=256&&m!=512) || cap<m || cap>1048576) throw std::invalid_argument("shadow geometry");
     start<<<1,1,0,stream>>>(s,m,cap);
 }
 void finish(State *s,int k,const int *ptr,bool discard,cudaStream_t stream) {

@@ -68,3 +68,62 @@ void bench_wide(Rank& r){
     }
     cudaEventDestroy(begin);cudaEventDestroy(end);
 }
+
+// Decode steps that two conversations could share: 16 rows twice against 32 rows once.
+void bench_rows(Rank& r){
+    require(r.n==1&&r.batch>=128,"row benchmark needs one device, M128 or wider");
+    r.mode=Rank::int8;
+    auto st=r.stream;
+    auto& a=r.layers[0];
+    auto& z=r.w;
+    cudaEvent_t begin,end;CU(cudaEventCreate(&begin));CU(cudaEventCreate(&end));
+    sample<<<128*I/256,256,0,st>>>(z.x);
+    auto time=[&](auto run){
+        run();run();r.sync();
+        std::unique_ptr<Graph> graph;
+        r.capture(graph,run);
+        constexpr int it=200;
+        CU(graph->replay(st));
+        CU(cudaEventRecord(begin,st));
+        for(int i=0;i<it;i++)CU(graph->replay(st));
+        CU(cudaEventRecord(end,st));r.sync();
+        float ms;CU(cudaEventElapsedTime(&ms,begin,end));
+        return ms*1000./it;
+    };
+    cout<<"op,rows,us,diff,elements\n";
+    for(string name:{"qkvg","o","gate_up","down"}){
+        l::Job j;
+        if(name=="qkvg"){j.count=4;j.w[0]=a.q;j.w[1]=a.k;j.w[2]=a.v;j.w[3]=a.gate;}
+        else if(name=="gate_up"){j.count=2;j.w[0]=a.g;j.w[1]=a.u;j.swiglu=j.single_silu=true;}
+        else j.w[0]=name=="o"?a.o:a.down;
+        int k=j.w[0].l.k,width=0;
+        for(int i=0;i<(j.swiglu?1:j.count);i++)width+=j.w[i].l.n;
+        j.a={z.z.a,z.z.scale,z.z.sum};
+        for(int i=0;i<128;i+=32)
+            CU(l::quantize(z.x+i*k,32,k,0,{j.a.a+i*k,j.a.scale+i,j.a.sums+i*(k/256)},nullptr,nullptr,st));
+        std::vector<B> ref,host;
+        for(int rows:{16,32,64,128}){
+            j.m=rows;j.rounded=z.g;
+            auto run=[&]{auto job=j;r.run(job,st);};
+            double us=time(run);
+            // Reference: one 16-row pass per block.
+            ref.resize(size_t(rows)*width);host.resize(ref.size());
+            CU(cudaMemcpy(host.data(),z.g,host.size()*2,cudaMemcpyDeviceToHost));
+            for(int i=0;i<rows;i+=16){
+                auto job=j;job.m=16;
+                job.a={j.a.a+i*k,j.a.scale+i,j.a.sums+i*(k/256)};
+                r.run(job,st);r.sync();
+                CU(cudaMemcpy(ref.data()+size_t(i)*width,z.g,size_t(16)*width*2,cudaMemcpyDeviceToHost));
+            }
+            size_t diff=0;
+            for(size_t i=0;i<ref.size();i++)diff+=std::memcmp(&ref[i],&host[i],2)!=0;
+            cout<<name<<","<<rows<<","<<us<<","<<diff<<","<<ref.size()<<std::endl;
+        }
+    }
+    auto gain=r.cfg.layers[1];
+    for(int rows:{16,32}){
+        cout<<"norm,"<<rows<<","<<time([&]{t::norm(rows,z.res,z.branch,gain.post_attn,gain.pre_ffn,z.taps,z.z,false,st);})<<",,\n";
+        cout<<"quant,"<<rows<<","<<time([&]{t::quantize_local(rows,I,z.x,z.z,st);})<<",,"<<std::endl;
+    }
+    cudaEventDestroy(begin);cudaEventDestroy(end);
+}

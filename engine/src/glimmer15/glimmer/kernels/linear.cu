@@ -510,6 +510,7 @@ template<bool I,int NT,bool Classic=false> __global__ void tensor(Plan p){
 __global__ void panel_a(const int *a,int4 *panel,int k){
     int stripe=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
     int c=stripe*32;
+    a+=blockIdx.y*4*k;panel+=blockIdx.y*k;
     if(c>=k)return;
     auto r=a+((l/4)*k+c)/4+l%4;
     panel[c+l]={r[0],r[2*k],r[4],r[2*k+4]};
@@ -719,7 +720,7 @@ cudaError_t conv_prefill(const bf *x,const bf *w,bf *y,int m,int n,int k,cudaStr
 }
 cudaError_t quantize(const bf *x,int m,int k,int phase,A8 a,bf *qdq,
                      const half *fixed,cudaStream_t s){
-    if(!x||!a.a||!a.scale||!a.sums||m<1||(m>16&&m!=64&&m!=128)||!valid_k(k,phase))return cudaErrorInvalidValue;
+    if(!x||!a.a||!a.scale||!a.sums||m<1||(m>16&&m!=32&&m!=64&&m!=128)||!valid_k(k,phase))return cudaErrorInvalidValue;
     if(!fixed){
         row_scale<<<m,256,0,s>>>(x,k,a.scale);
         auto e=cudaGetLastError();if(e!=cudaSuccess)return e;
@@ -729,8 +730,10 @@ cudaError_t quantize(const bf *x,int m,int k,int phase,A8 a,bf *qdq,
     return cudaGetLastError();
 }
 namespace {
+bool panel_merge(const Job&,int tile);
 int select_tile(const Job& j){
     if(j.tile)return j.tile;
+    if(j.m==32&&panel_merge(j,16))return 16;
     if(j.m==16&&j.head==Head::none&&!j.swiglu){
         auto l=j.w[0].l;
         if(j.a.a&&(l.k<=4992||(l.k==6656&&l.n<=6656)||j.quarters))return 16;
@@ -750,7 +753,7 @@ bool local_reduce(const Job& j,int tile){
 // The K panel consumes one byte per input value. The reduction
 // itself stays in SMEM, with no global FP32 partials.
 bool panel_merge(const Job& j,int tile){
-    if(j.m!=16||tile!=16||!j.a.a||j.swiglu||j.head!=Head::none||
+    if((j.m!=16&&j.m!=32)||tile!=16||!j.a.a||j.swiglu||j.head!=Head::none||
        j.split!=4||!j.compact||j.w[0].l.phase)return false;
     int n=0;
     for(int i=0;i<j.count;i++){
@@ -774,7 +777,7 @@ size_t workspace(const Job& j){
     if(j.head!=Head::none)
         return 2*sizeof(Hit)*j.m*((j.w[0].l.n+63)/64)*(j.head==Head::draft16?16:1);
     int tile=select_tile(j);
-    if(panel_merge(j,tile))return size_t(j.w[0].l.k)*16;
+    if(panel_merge(j,tile))return size_t(j.w[0].l.k)*j.m;
     if(half_o(j,tile)||short_o(j,tile))return 0;
     if(local_reduce(j,tile))return 0;
     size_t extra=tile==16&&j.m==16&&j.a.a&&!j.swiglu?size_t(j.w[0].l.k)*16:0;
@@ -786,7 +789,7 @@ size_t workspace(const Job& j){
 cudaError_t launch(const Job& request,void *scratch,size_t bytes,cudaStream_t s){
     Job j=request;
     j.tile=select_tile(request);
-    if(j.m<1||(j.m>16&&j.m!=64&&j.m!=128)||j.count<=0||j.count>4||j.split<1||j.split>16||
+    if(j.m<1||(j.m>16&&j.m!=32&&j.m!=64&&j.m!=128)||j.count<=0||j.count>4||j.split<1||j.split>16||
        (j.subgroup!=8&&j.subgroup!=16&&j.subgroup!=32)||(j.tile!=64&&j.tile!=32&&j.tile!=8&&j.tile!=16)||
        (j.head!=Head::none&&j.head!=Head::greedy&&j.head!=Head::draft16)||
        (!j.out&&!j.rounded&&!j.direct[0]&&j.head==Head::none)||
@@ -806,7 +809,14 @@ cudaError_t launch(const Job& request,void *scratch,size_t bytes,cudaStream_t s)
     bool panel=j.tile==16&&j.m==16&&j.a.a&&!j.swiglu&&(j.split==1||j.compact);
     for(int i=0;i<j.count;++i)if(j.w[i].l.n%16)panel=false;
     if((!direct&&j.tile==8)||j.tile==16)p.job.tile=64;
-    if(j.m>16)p.job.tile=j.tile==32?32:64;
+    // Complete gs256 groups and full output tiles: the M64 (or M32) x N64 path.
+    bool regular=j.a.a&&j.m>16&&j.tile!=32&&!j.w[0].l.phase&&j.w[0].l.k%256==0&&j.subgroup==8;
+    bool partition=regular&&j.split>1&&j.compact&&!j.swiglu,aligned=regular&&j.split==1;
+    for(int i=0;i<j.count;i++){
+        if(j.w[i].l.n%64)partition=false;
+        if(j.w[i].l.n%(j.swiglu?32:64))aligned=false;
+    }
+    if(j.m>16)p.job.tile=j.tile==32||(j.m==32&&!partition&&!aligned)?32:64;
     int tile=local?(j.swiglu?8:j.tile):direct?8:j.m<3?128/j.subgroup:(j.swiglu?p.job.tile/2:p.job.tile);
     int blocks=0;
     for(int i=0;i<j.count;++i){
@@ -828,9 +838,13 @@ cudaError_t launch(const Job& request,void *scratch,size_t bytes,cudaStream_t s)
         int k=j.w[0].l.k;
         for(int i=0;i<j.count;i++)p.end[i]=(p.offset[i]+j.w[i].l.n)/16;
         auto panel=(int4*)scratch;
-        panel_a<<<k/128,128,0,s>>>((const int*)j.a.a,panel,k);
+        panel_a<<<dim3(k/128,j.m/16),128,0,s>>>((const int*)j.a.a,panel,k);
         auto e=cudaGetLastError();if(e)return e;
-        if(k==4096)panel_quarters<4096><<<p.width/16,128,0,s>>>(p,panel);
+        if(j.m==32){
+            if(k==4096)panel_quarters<4096,2><<<p.width/16,128,0,s>>>(p,panel);
+            else if(k==6656)panel_quarters<6656,2><<<p.width/16,128,0,s>>>(p,panel);
+            else panel_quarters<19968,2><<<p.width/16,128,0,s>>>(p,panel);
+        }else if(k==4096)panel_quarters<4096><<<p.width/16,128,0,s>>>(p,panel);
         else if(k==6656)panel_quarters<6656><<<p.width/16,128,0,s>>>(p,panel);
         else panel_quarters<19968><<<p.width/16,128,0,s>>>(p,panel);
         return cudaGetLastError();
@@ -909,12 +923,12 @@ cudaError_t launch(const Job& request,void *scratch,size_t bytes,cudaStream_t s)
             else prefill<false,3,32><<<grid,32,0,s>>>(p);
         }else{
             grid.z=j.m/64;
-            bool aligned=j.a.a&&j.split==1&&!j.w[0].l.phase&&j.w[0].l.k%256==0&&j.subgroup==8;
-            for(int i=0;i<j.count;i++)if(j.w[i].l.n%tile)aligned=false;
-            bool partition=j.a.a&&j.split>1&&j.compact&&!j.swiglu&&
-                           !j.w[0].l.phase&&j.w[0].l.k%256==0&&j.subgroup==8;
-            for(int i=0;i<j.count;i++)if(j.w[i].l.n%64)partition=false;
-            if(partition){
+            if(j.m==32){
+                grid.z=1;
+                if(partition)aligned_prefill<false,false,true,32><<<grid,64,0,s>>>(p);
+                else if(j.swiglu)aligned_prefill<true,false,false,32><<<grid,64,0,s>>>(p);
+                else aligned_prefill<false,false,false,32><<<grid,64,0,s>>>(p);
+            }else if(partition){
                 aligned_prefill<false,false,true><<<grid,128,0,s>>>(p);
             }else if(j.a.a&&j.split==1&&j.count==1&&j.w[0].l.k==4992&&j.w[0].l.n%64==0&&j.subgroup==8){
                 aligned_prefill<false,true><<<grid,128,0,s>>>(p);

@@ -338,7 +338,8 @@ __global__ void __launch_bounds__(128,2) swiglu_quant(Job j,A8 dst,float *peaks)
 
 // Four warps, each with one entire canonical TP partition. The two
 // half-groups on adjacent down shards must use different activation sums.
-template<int K>
+// Halves=2 runs two 16-row blocks over one read of the weights.
+template<int K,int Halves=1>
 __global__ void panel_quarters(Plan p,const int4 *panel){
     constexpr int G=K/256;
     constexpr bool down=K==19968;
@@ -348,35 +349,49 @@ __global__ void panel_quarters(Plan p,const int4 *panel){
     auto codes=(const U*)w.codes+block*2*K+l;
     int first=part*G/4,last=((part+1)*G+(down?3:0))/4;
     int edge=19+part/2*39;
-    float total[2][4]={};
+    float total[Halves][2][4]={};
     #pragma unroll 1
     for(int g=first;g<last;g++){
-        int d[2][4]={};
-        int a0=p.job.a.sums[r*G+g],a1=p.job.a.sums[(r+8)*G+g];
+        int d[Halves][2][4]={},a[Halves][2];
+        #pragma unroll
+        for(int h=0;h<Halves;h++){
+            a[h][0]=p.job.a.sums[(h*16+r)*G+g];
+            a[h][1]=p.job.a.sums[(h*16+r+8)*G+g];
+        }
         if(down&&g==edge){
-            int s0=0,s1=0;
+            int s[Halves][2]={};
             #pragma unroll
             for(int i=0;i<4;i++){
                 int c=edge*256+(part%2)*128+i*32;
-                int4 v=panel[c+l];
-                mma8(d[0],v.x,v.y,v.z,v.w,codes[c]);
-                mma8(d[1],v.x,v.y,v.z,v.w,codes[c+K]);
-                s0=dp(v.x,0x01010101,dp(v.z,0x01010101,s0));
-                s1=dp(v.y,0x01010101,dp(v.w,0x01010101,s1));
+                U b0=codes[c],b1=codes[c+K];
+                #pragma unroll
+                for(int h=0;h<Halves;h++){
+                    int4 v=panel[h*K+c+l];
+                    mma8(d[h][0],v.x,v.y,v.z,v.w,b0);
+                    mma8(d[h][1],v.x,v.y,v.z,v.w,b1);
+                    s[h][0]=dp(v.x,0x01010101,dp(v.z,0x01010101,s[h][0]));
+                    s[h][1]=dp(v.y,0x01010101,dp(v.w,0x01010101,s[h][1]));
+                }
             }
             #pragma unroll
-            for(int i=1;i<=2;i*=2){
-                s0+=__shfl_xor_sync(mask,s0,i);
-                s1+=__shfl_xor_sync(mask,s1,i);
-            }
-            a0=s0;a1=s1;
+            for(int h=0;h<Halves;h++)
+                #pragma unroll
+                for(int z=0;z<2;z++){
+                    #pragma unroll
+                    for(int i=1;i<=2;i*=2)s[h][z]+=__shfl_xor_sync(mask,s[h][z],i);
+                    a[h][z]=s[h][z];
+                }
         }else{
             #pragma unroll
             for(int i=0;i<8;i++){
                 int c=g*256+i*32;
-                int4 v=panel[c+l];
-                mma8(d[0],v.x,v.y,v.z,v.w,codes[c]);
-                mma8(d[1],v.x,v.y,v.z,v.w,codes[c+K]);
+                U b0=codes[c],b1=codes[c+K];
+                #pragma unroll
+                for(int h=0;h<Halves;h++){
+                    int4 v=panel[h*K+c+l];
+                    mma8(d[h][0],v.x,v.y,v.z,v.w,b0);
+                    mma8(d[h][1],v.x,v.y,v.z,v.w,b1);
+                }
             }
         }
         #pragma unroll
@@ -384,33 +399,40 @@ __global__ void panel_quarters(Plan p,const int4 *panel){
             auto m=w.meta+((block*2+j)*G+g)*8+2*t;
             auto u=decode(m[0]),v=decode(m[1]);
             #pragma unroll
-            for(int z=0;z<4;z++){
-                float f=term(d[j][z],z<2?a0:a1,z%2?v:u);
-                total[j][z]=__fadd_rn(total[j][z],f);
-            }
+            for(int h=0;h<Halves;h++)
+                #pragma unroll
+                for(int z=0;z<4;z++){
+                    float f=term(d[h][j][z],a[h][z/2],z%2?v:u);
+                    total[h][j][z]=__fadd_rn(total[h][j][z],f);
+                }
         }
     }
-    __shared__ float sums[4][2][128];
+    __shared__ float sums[Halves][4][2][128];
     #pragma unroll
-    for(int j=0;j<2;j++){
+    for(int h=0;h<Halves;h++)
         #pragma unroll
-        for(int z=0;z<4;z++)sums[part][j][l+z*32]=total[j][z];
-    }
+        for(int j=0;j<2;j++){
+            #pragma unroll
+            for(int z=0;z<4;z++)sums[h][part][j][l+z*32]=total[h][j][z];
+        }
     __syncthreads();
-    int m=r+part/2*8;
-    float scale=float(p.job.a.scale[m]);
     #pragma unroll
-    for(int j=0;j<2;j++){
-        float a[4];
+    for(int h=0;h<Halves;h++){
+        int m=h*16+r+part/2*8;
+        float scale=float(p.job.a.scale[m]);
         #pragma unroll
-        for(int i=0;i<4;i++){
-            float v=sums[i][j][threadIdx.x];
-            a[i]=K!=6656?__fmul_rn(scale,v):v;
+        for(int j=0;j<2;j++){
+            float x[4];
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                float v=sums[h][i][j][threadIdx.x];
+                x[i]=K!=6656?__fmul_rn(scale,v):v;
+            }
+            float y=__fadd_rn(x[0],x[1]);
+            float z=K!=6656?__fadd_rn(y,__fadd_rn(x[2],x[3])):
+                         __fmul_rn(scale,__fadd_rn(__fadd_rn(y,x[2]),x[3]));
+            int n=(block*2+j)*8+t*2+part%2;
+            p.store(m,p.offset[wi]+n,z);
         }
-        float x=__fadd_rn(a[0],a[1]);
-        float y=K!=6656?__fadd_rn(x,__fadd_rn(a[2],a[3])):
-                     __fmul_rn(scale,__fadd_rn(__fadd_rn(x,a[2]),a[3]));
-        int n=(block*2+j)*8+t*2+part%2;
-        p.store(m,p.offset[wi]+n,y);
     }
 }

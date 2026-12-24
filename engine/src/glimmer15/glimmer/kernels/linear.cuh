@@ -26,7 +26,7 @@ enum class Head { none, draft16, greedy };
 struct Hit { float score; int id; };
 struct Job {
     Weight w[4]{};           // e.g. {Q,K,V,gate} or {gate,up}, shared K/phase
-    int count=1, m=16;       // 1..16, 64 or 128. Heads require M=3..16.
+    int count=1, m=16;       // 1..16, 32, 64 or 128. Heads require M=3..16.
     const bf *x=nullptr;     // W4A16 inputs, optionally quantized then dequantized
     A8 a{};                  // a.a != nullptr selects W4A8 instead of W4A16
     float *out=nullptr;      // FP32 [M,sum(N_i)], optional full logits for head
@@ -42,7 +42,7 @@ struct Job {
     int *half_sums=nullptr;
     int subgroup=8;          // GEMV 8/16/32. Generic M64/128 A8: 3/2/4 stages.
     int tile=0;              // 0 = auto (N16 narrow decode). 8/16/32/64 override.
-                             // M64/128: 32 = single warp, otherwise N64.
+                             // M32 and tile=32 = single warp, otherwise N64.
     Head head=Head::none;    // fused, count=1, M>=3, tile=0/64, split=1
     int base_id=0;           // first global token ID on this rank
     int q_split=0;           // optional draft Q split <= split (M16 A16, count=3, tile=0/64)
