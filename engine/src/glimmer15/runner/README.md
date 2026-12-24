@@ -70,17 +70,26 @@ At capacities up to 32768 the decoded K/V buffers also use 1024 bytes per slot.
 The prompt ID buffer adds four bytes per slot. These figures exclude the
 weights, fixed rings, other scratch, graphs and the optional image encoder.
 
-Supply the full history for each request. The runner compares token IDs
-with the previous prompt and restores the longest common prefix. At least
-one input token always runs to recover next-token logits. Global target KV
-stays in device memory. Local target and draft KV use different rings.
-The runner copies completed prompt windows to host RAM before they wrap,
-then restores the last 2048 rows ending at the match. It excludes speculative
-and generated rows. Host storage grows in 2048-token pages up to the largest
-prompt seen (about 59 KiB per token on one rank, 39.5 KiB per token per rank
-with split attention). Use `"reuse":false` for a cold pass. The resulting
-prompt still becomes the next cache entry. `cached_tokens` reports the actual
-match used. `setup_s` includes restoration, `pp_s` includes new snapshots.
+Supply the full history for each request. The runner keeps several earlier
+prompts in host RAM, picks the one with the longest common prefix, by token
+IDs and image rows, and continues from there. At least one input token always
+runs to recover next-token logits. Every completed 2048-token window of a
+prompt is copied to a host page: local target KV, draft KV and global KV,
+about 64 KiB per token on one rank. Speculative and generated rows are left
+out. A switch uploads the last 2048 local rows and the global rows the card
+does not already hold, about 0.4 GB per 100,000 tokens.
+
+Prompts with a common prefix share its pages. A prompt that continues an
+earlier one replaces it, unless 1024 or more tokens of the old one would be
+lost; prompts under 1024 tokens are kept only until the next request.
+`GLIMMER_PARK_MIB` (default 32768) limits the host pages and image rows, least
+recently used prompts first. The running prompt always keeps its own pages,
+also above the limit. If host memory runs out, earlier prompts are dropped and
+the request goes on. Use `"reuse":false` for a cold pass. The resulting prompt
+still becomes a cache entry. `cached_tokens` reports the match used,
+`restored_tokens` the part uploaded from host pages, `parked` and `parked_mib`
+the prompts and memory held. `setup_s` includes restoration, `pp_s` includes
+new snapshots.
 
 The following JSON fields are optional.
 
@@ -130,7 +139,7 @@ must contain exactly that many patch IDs (200092). Wait for the runner's
 data on a validation error. The rows stay in host memory; each rank uploads
 the ones in the current prefill chunk and scatters them before the target.
 The prefix match compares the row bytes as well as token IDs.
-The frontend also keeps one image batch in host memory; `prefix_cache: false`
+The frontend also keeps up to 1 GiB of encoded images in host memory; `prefix_cache: false`
 disables KV reuse, not reuse of these independent image features.
 
 ## Optional projection

@@ -14,6 +14,7 @@ MAX_PIXELS = 16_000_000
 # Per request, over every image in the history. Rows stay in host memory (13 KiB each).
 MAX_ROWS = 65536  # runner/request.cpp rejects more
 MAX_TOTAL_PIXELS = 256_000_000
+CACHE_BYTES = 1 << 30  # encoded images kept in host memory for later turns and other conversations
 MIME = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
 MLP_ROWS = 4096
 # GPU tower as held after a 4096-token image: 3.0 GiB (packed weights 1.6, working memory 1.3, CUDA context) and margin.
@@ -217,7 +218,7 @@ class Vision:
         self.device = None
         self.tensors = None
         self.reserve = False
-        self.cache = {}
+        self.cache = {}  # image key -> feature bytes, least recently used first
         self.config = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
         proc = json.loads((self.root / "processor_config.json").read_text(encoding="utf-8"))["image_processor"]
         self.limit = proc["max_image_tokens"]
@@ -271,7 +272,14 @@ class Vision:
                 hits += 1
             used[key] = data
             rows.append(data)
-        self.cache = used
+        for key, data in used.items():
+            self.cache.pop(key, None)
+            self.cache[key] = data
+        size = sum(map(len, self.cache.values()))
+        for key in list(self.cache):
+            if size <= CACHE_BYTES or key in used:
+                break
+            size -= len(self.cache.pop(key))
         return b"".join(rows), hits
 
     def features(self, images):

@@ -1,5 +1,7 @@
 #include "runner/request.hpp"
 #include "runner/control.hpp"
+#include "runner/conversations.hpp"
+#include <numeric>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -63,6 +65,63 @@ int main() try {
         try { v.load("","1",range); }
         catch(const std::runtime_error&) { continue; }
         throw std::runtime_error("invalid layer range accepted");
+    }
+    {
+        // Conversations: longest prefix, forks, short prompts, images, eviction.
+        using C=glimmer::Conversations;
+        constexpr size_t page=100;
+        auto check=[](bool ok,const char* why){if(!ok)throw std::runtime_error(why);};
+        auto prompt=[](int n,int from){std::vector<int> v(n);std::iota(v.begin(),v.end(),from);return v;};
+        auto pages=[](int n){
+            C::Pages p(1);
+            for(int i=0;i<(n+C::page_rows-1)/C::page_rows;i++)p[0].emplace_back(new char[page]);
+            return p;
+        };
+        std::vector<uint16_t> none;
+        C store(10*page);
+        auto a=prompt(5000,0),b=prompt(5000,100000);
+        store.close(a,none,pages(5000));
+        store.close(b,none,pages(5000));
+        // Back to A: nothing of it is left on the card.
+        auto longer=a;longer.push_back(7);
+        auto m=store.open(longer,none,true);
+        check(m.cached==5000&&m.on_card==0&&m.pages[0].size()==3&&store.count()==1,"switch back");
+        check(m.pages[0][0].use_count()==1,"continued prompt still shared");
+        store.close(longer,none,std::move(m.pages));
+        // The same prompt again: one row runs, all others are on the card.
+        m=store.open(longer,none,true);
+        check(m.cached==5000&&m.on_card==5000,"repeat");
+        store.close(longer,none,std::move(m.pages));
+        // A long remainder survives a fork and shares the prefix pages.
+        auto fork=prompt(3000,0);fork.push_back(5);
+        m=store.open(fork,none,true);
+        check(m.cached==3000&&m.on_card==3000&&m.pages[0].size()==2&&m.pages[0][0].use_count()==2,"fork");
+        store.close(fork,none,std::move(m.pages));
+        check(store.count()==3&&store.bytes(page)==6*page,"shared pages counted once");
+        check(store.open(longer,none,true).on_card==3000,"card holds only the common prefix");
+        store.close(prompt(10,9),none,pages(10));
+        size_t before=store.count();
+        check(store.open(b,none,false).cached==0,"reuse off");
+        check(store.count()==before-1,"short prompt kept");
+        // Same patch IDs, other pixels.
+        C images(10*page);
+        std::vector<int> picture{1,-1,2,3};
+        std::vector<uint16_t> red(C::row,1),blue(C::row,2);
+        images.close(picture,red,pages(4));
+        check(images.open({1,-1,2,3,4},blue,true).cached==1,"other image matched");
+        images.close(picture,red,pages(4));
+        check(images.open({1,-1,2,3,4},red,true).cached==4,"same image missed");
+        // Least recently used first; the running prompt's pages always count.
+        C small(4*page);
+        small.close(a,none,pages(3000));
+        small.close(b,none,pages(3000));
+        small.trim(pages(3000),0,page);
+        check(small.count()==1&&small.open(a,none,true).cached==0,"eviction order");
+        small.trim(pages(20000),0,page);
+        check(small.count()==0&&!small.drop_oldest(),"running prompt above the limit");
+        // Lost pages: the card's rows alone cannot restore the rings.
+        small.close(a,none,{});
+        check(small.open(longer,none,true).cached==0,"unsaved prompt reused");
     }
     std::cout<<"request tests passed\n";
     return 0;

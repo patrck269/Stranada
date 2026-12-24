@@ -248,6 +248,7 @@ class Runner:
                 self.proc.stdin.write("stop\n")
                 row = self.read()
             self.note(f"request prompt={len(ids)} cached={row.get('cached_tokens')} "
+                      f"restored={row.get('restored_tokens')} parked={row.get('parked')} "
                       f"completion={len(row.get('ids', ()))} tok_s={row.get('tok_s', 0):.1f} "
                       f"mode={'sampled' if sampled else 'greedy'} finish={finish} "
                       f"wall_s={row.get('wall_s', 0):.2f}")

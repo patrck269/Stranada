@@ -8,6 +8,7 @@
 #include "glimmer/weights/weights.hpp"
 #include "control.hpp"
 #include "request.hpp"
+#include "conversations.hpp"
 #include <iostream>
 #include <cstring>
 #include <algorithm>
@@ -222,36 +223,64 @@ struct Rank: t::Linear {
     int id,n,na,split=1,subgroup=8,tile=64,blocks=8;
     int head_rows=0;
     bool collect_logits=false;
-    // Absolute prompt rows, layer-major inside each host page. Global
-    // attention already has linear storage on the device. The two local
-    // rings wrap independently and decode can overwrite both completely.
-    vector<std::unique_ptr<char[]>> history;
-    void transfer(int from,int to,bool restore){
-        int row_bytes=cfg.heads==32?512:256;
-        constexpr int draft_bytes=d::K*sizeof(B);
+    // Absolute prompt rows, layer-major inside each host page. The two
+    // local rings wrap independently and decode can overwrite both
+    // completely. The global rows let another conversation use the card.
+    // Conversations with a common prefix share its pages.
+    using Page=Conversations::Page;
+    vector<Page> history;
+    static constexpr int draft_bytes=d::K*sizeof(B);
+    int row_bytes()const{return cfg.heads==32?512:256;}
+    int global_bytes()const{return cfg.heads==32?160:80;}
+    size_t page_bytes()const{return size_t(d::W)*(78*row_bytes()+10*draft_bytes+26*global_bytes());}
+    // Pages this rank must allocate to save rows [from,to).
+    int new_pages(int from,int to)const{
+        int count=(to+d::W-1)/d::W-int(history.size());
+        if(from%d::W&&history[from/d::W].use_count()>1)count++;
+        return std::max(count,0);
+    }
+    // f(device array, slots in its ring or 0, bytes per row), in page order.
+    template<class F> void arrays(bool ring,bool global,F f){
+        for(int i=0;i<52;i++)if(i%4!=3){
+            f(ring?w.keys[i]:nullptr,t::ring,row_bytes());
+            f(ring?w.values[i]:nullptr,t::ring,row_bytes());
+        }
+        for(int i=0;i<5;i++){
+            f(ring?cache[i].key:nullptr,d::W,draft_bytes);
+            f(ring?cache[i].value:nullptr,d::W,draft_bytes);
+        }
+        for(int i=3;i<52;i+=4){
+            f(global?w.keys[i]:nullptr,0,global_bytes());
+            f(global?w.values[i]:nullptr,0,global_bytes());
+        }
+    }
+    void transfer(int from,int to,bool restore,bool ring=true,bool global=true){
         while(from<to){
             int page=from/d::W,off=from%d::W;
-            int count=std::min({to-from,d::W-off,t::ring-from%t::ring});
+            int count=std::min({to-from,d::W-off,ring?t::ring-from%t::ring:d::W});
             if(int(history.size())<=page){
                 require(!restore&&page==int(history.size()),"missing prompt page");
-                history.emplace_back(new char[d::W*(78*row_bytes+10*draft_bytes)]);
+                history.emplace_back(new char[page_bytes()]);
+            }else if(!restore&&history[page].use_count()>1){
+                // Another conversation continues differently from here.
+                Page copy(new char[page_bytes()]);
+                size_t base=0;
+                arrays(false,false,[&](void*,int,int bytes){
+                    std::memcpy(copy.get()+base,history[page].get()+base,size_t(off)*bytes);
+                    base+=size_t(d::W)*bytes;
+                });
+                history[page]=std::move(copy);
             }
             char* base=history[page].get();
-            auto copy=[&](void* device,int ring,int bytes){
-                auto gpu=static_cast<char*>(device)+(from%ring)*bytes;
-                auto cpu=base+off*bytes;
-                if(restore)CU(cudaMemcpy(gpu,cpu,count*bytes,cudaMemcpyHostToDevice));
-                else CU(cudaMemcpy(cpu,gpu,count*bytes,cudaMemcpyDeviceToHost));
-                base+=d::W*bytes;
-            };
-            for(int i=0;i<52;i++)if(i%4!=3){
-                copy(w.keys[i],t::ring,row_bytes);
-                copy(w.values[i],t::ring,row_bytes);
-            }
-            for(int i=0;i<5;i++){
-                copy(cache[i].key,d::W,draft_bytes);
-                copy(cache[i].value,d::W,draft_bytes);
-            }
+            arrays(ring,global,[&](void* device,int slots,int bytes){
+                if(device){
+                    auto gpu=static_cast<char*>(device)+size_t(slots?from%slots:from)*bytes;
+                    auto cpu=base+size_t(off)*bytes;
+                    if(restore)CU(cudaMemcpy(gpu,cpu,size_t(count)*bytes,cudaMemcpyHostToDevice));
+                    else CU(cudaMemcpy(cpu,gpu,size_t(count)*bytes,cudaMemcpyDeviceToHost));
+                }
+                base+=size_t(d::W)*bytes;
+            });
             from+=count;
         }
     }
@@ -712,7 +741,8 @@ struct Rank: t::Linear {
         CU(cudaGetLastError());
         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
     }
-    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0){
+    // The first `on_card` cached rows are already in the global KV.
+    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0,int on_card=0){
         use();
         if(precision=="a8")mode=int8;
         else if(precision=="mix")mode=mixed;
@@ -732,7 +762,8 @@ struct Rank: t::Linear {
         CU(cudaMemcpy(state,&init,sizeof(init),cudaMemcpyHostToDevice));
         t::State target{cached,0,0,0};
         CU(cudaMemcpy(w.state,&target,sizeof(target),cudaMemcpyHostToDevice));
-        if(cached)transfer(std::max(0,cached-d::W),cached,true);
+        if(cached)transfer(std::max(0,cached-d::W),cached,true,true,false);
+        if(on_card<cached)transfer(on_card,cached,true,false,true);
         if(save)CU(cudaMemset(cache,0,5*sizeof(d::Cache)));
         CU(cudaMemcpy(prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
         CU(cudaDeviceSynchronize());
@@ -856,23 +887,17 @@ struct Session {
         require(dst.good()&&written==test.tokens,"teacher output size");
         cout<<name<<" "<<tag<<" rows="<<written<<std::endl;
     }
-    vector<int> previous;
-    vector<uint16_t> previous_image;
+    Conversations parked{size_t(std::max(0,env("GLIMMER_PARK_MIB",32768)))<<20};
     void run(const Case& test,Options* options=nullptr){
         bool resident=options!=nullptr;
         bool sampling=resident&&options->temperature>0;
         const char* audit=resident?getenv("GLIMMER_STDIO_LOGITS"):nullptr;
-        int cached=0;
-        if(resident&&options->reuse){
-            int limit=std::min(previous.size(),test.ids.size()-1);
-            while(cached<limit&&previous[cached]==test.ids[cached]){
-                int token=test.ids[cached];
-                if(token<0){
-                    size_t offset=size_t(-1-token)*H;
-                    if(std::memcmp(previous_image.data()+offset,options->image.data()+offset,H*2))break;
-                }
-                ++cached;
-            }
+        int cached=0,on_card=0;
+        if(resident){
+            auto found=parked.open(test.ids,options->image,options->reuse);
+            cached=found.cached;on_card=found.on_card;
+            for(size_t i=0;i<ranks.size();i++)
+                ranks[i]->history=found.pages.empty()?vector<Rank::Page>{}:std::move(found.pages[i]);
         }
         bool directed=ranks.front()->directed;
         require(!directed||(mesh.nr==1&&test.mode=="graph"&&!getenv("GLIMMER_TEACHER")&&
@@ -909,7 +934,7 @@ struct Session {
             std::any_of(input.begin()+cached,input.end(),[](int id){return id<0;});
         each([&](Rank& r){
             r.collect_logits=sampling||audit;
-            r.reset(input,test.tokens,test.precision,test.wire,cached);
+            r.reset(input,test.tokens,test.precision,test.wire,cached,on_card);
             r.image_mem.reset();
             r.image=nullptr;
             if(images){
@@ -973,10 +998,28 @@ struct Session {
         // All supported widths divide the draft window. Copy each
         // complete window before the next chunk can wrap over it.
         int saved=cached;
+        bool keep=true;
         auto snapshot=[&](int end){
             // Synchronize all ranks before any blocking host copy.
             sync();
-            each([&](Rank& r){r.transfer(saved,end,false);});
+            while(keep){
+                size_t need=0;
+                Conversations::Pages active;
+                for(auto& r:ranks){
+                    need+=r->new_pages(saved,end)*r->page_bytes();
+                    active.push_back(r->history);
+                }
+                parked.trim(active,need,ranks[0]->page_bytes());
+                active.clear();
+                try{
+                    each([&](Rank& r){r.transfer(saved,end,false);});
+                    break;
+                }catch(const std::bad_alloc&){
+                    // Host memory is short: give up other conversations first,
+                    // then this one's reuse. The request itself goes on.
+                    if(!parked.drop_oldest())keep=false;
+                }
+            }
             saved=end;
         };
         for(int i=0;i<chunks+tail;i++){
@@ -1005,8 +1048,12 @@ struct Session {
         if(mesh.nr>1)cerr<<"prefill complete\n";
         if(resident){
             snapshot(p);
-            previous=test.ids;
-            previous_image=std::move(options->image);
+            vector<vector<Rank::Page>> pages;
+            for(auto& r:ranks){
+                if(keep)pages.push_back(std::move(r->history));
+                r->history.clear();
+            }
+            parked.close(test.ids,std::move(options->image),std::move(pages));
         }
         int first=ranks[0]->anchor();
         each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});
@@ -1133,7 +1180,7 @@ struct Session {
         double sec=end-started;
         cout<<"{\"tp\":\""<<test.topology<<"\",\"mode\":\""<<test.mode<<"\",\"precision\":\""<<test.precision
             <<"\",\"wire\":\""<<test.wire<<"\",\"prompt\":\""<<std::filesystem::path(test.path).filename().string()
-            <<"\",\"n\":"<<p<<",\"cached_tokens\":"<<cached<<",\"draft_tp\":"<<ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)<<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
+            <<"\",\"n\":"<<p<<",\"cached_tokens\":"<<cached<<",\"restored_tokens\":"<<cached-on_card<<",\"parked\":"<<parked.count()<<",\"parked_mib\":"<<(parked.bytes(ranks[0]->page_bytes())>>20)<<",\"draft_tp\":"<<ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)<<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
             <<",\"tok_s\":"<<(sec>0?(ids.size()-1)/sec:0)<<",\"rounds\":"<<rounds<<",\"tau\":"<<double(ids.size()-1)/std::max(rounds,1)
             <<",\"ms\":"<<sec*1000/std::max(rounds,1)<<",\"ids\":[";
         for(size_t i=0;i<ids.size();++i)cout<<(i?",":"")<<ids[i];
@@ -1238,7 +1285,7 @@ int main(int argc,char** argv){
                 active=std::make_unique<Session>(hybrid?4:std::stoi(t.topology),hybrid,wt,dr,cap);
                 cerr<<"load "<<now()-load<<" s\n";prev=t.topology;
             }
-            if(env("GLIMMER_PP_BENCH",0)){bench_wide(*active->ranks[0]);return 0;}
+            if(int kind=env("GLIMMER_PP_BENCH",0)){(kind==2?bench_rows:bench_wide)(*active->ranks[0]);return 0;}
             active->run(t);
         }
         return 0;
