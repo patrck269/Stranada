@@ -100,6 +100,14 @@ def history(messages, images=None):
     return result
 
 
+class BadOutput(ValueError):
+    """The model wrote a malformed call. The request was fine, so a client may retry it."""
+
+    def __init__(self, message, detail=""):
+        super().__init__(message)
+        self.detail = detail
+
+
 class Policy:
     def __init__(self, request):
         tools = request.get("tools")
@@ -165,22 +173,44 @@ INVOKE = re.compile(r'<atem:invoke\s+name="([^"]+)">\s*(.*?)</atem:invoke>', re.
 PARAM = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
 
 
+TAG = re.compile(r'</?atem:[a-z_]+(?:\s+name="[^"]{0,64}")?>')
+
+
+def shape(recipient, body):
+    """Tags and text lengths only, so a log line never carries what the model wrote."""
+    out, end = [], 0
+    for tag in TAG.finditer(body):
+        gap = body[end:tag.start()]
+        if gap.strip():
+            out.append(f"[{len(gap)}]")
+        out.append(tag[0].replace("atem:", ""))
+        end = tag.end()
+    if body[end:].strip():
+        out.append(f"[{len(body) - end}]")
+    return f"to={recipient[:64]!r} " + "".join(out)[:600]
+
+
+def resolve(name, schemas):
+    """The model sometimes writes a tool name as its own namespace ("read.read")."""
+    return name if name in schemas else name.rpartition(".")[2]
+
+
 def parse_call(recipient, body, schemas):
     # Values are unescaped text, not XML. Preserve whitespace and strings
     # that look like numbers, including postal codes and account IDs.
     block = re.fullmatch(r'\s*<atem:function_calls>\s*(.*?)\s*</atem:function_calls>\s*', body, re.S)
     call = INVOKE.fullmatch(block[1]) if block else None
-    if not call or html.unescape(call[1]) != recipient or recipient not in schemas:
-        fail("malformed or unexpected function call")
+    tool = resolve(recipient, schemas)
+    if not call or tool not in schemas or resolve(html.unescape(call[1]), schemas) != tool:
+        raise BadOutput("malformed or unexpected function call", shape(recipient, body))
+    recipient = tool
     args = {}
     rest = call[2].lstrip()
     while rest:
         match = PARAM.match(rest)
         if not match:
-            fail("malformed tool parameter")
+            raise BadOutput("malformed tool parameter", shape(recipient, body))
         key, value = html.unescape(match[1]), match[2]
-        if key in args:
-            fail("duplicate tool parameter")
         schema = schemas[recipient].get(key)
         kind = schema.get("type") if isinstance(schema, dict) else None
         if kind != "string":
@@ -188,7 +218,10 @@ def parse_call(recipient, body, schemas):
                 value = json.loads(value)
             except ValueError:
                 if kind in ("number", "integer", "boolean", "object", "array", "null"):
-                    fail("invalid JSON tool parameter")
+                    raise BadOutput("invalid JSON tool parameter")
+        # A repeated but identical parameter is harmless; two different values are not ours to choose between.
+        if key in args and args[key] != value:
+            raise BadOutput("conflicting duplicate tool parameter")
         args[key] = value
         rest = rest[match.end():].lstrip()
     return dict(id="call_" + uuid.uuid4().hex, type="function",
@@ -220,7 +253,7 @@ class Channels:
         if name not in ("self", "user", "commentary"):
             if final and not truncated:
                 if self.calls and not self.policy.parallel:
-                    fail("parallel calls are disabled")
+                    raise BadOutput("parallel calls are disabled")
                 call = parse_call(name, self.buffer, self.policy.schemas)
                 self.emit(dict(tool_calls=[dict(index=len(self.calls), **call)]))
                 self.calls.append(call)
@@ -233,7 +266,7 @@ class Channels:
                 self.buffer = self.buffer[:pos]
                 self.stopped = True
         if not private and re.search(r"</?atem:", self.buffer):
-            fail("unexpected ATEM in text channel")
+            raise BadOutput("unexpected ATEM in text channel")
         # Hold possible prefixes of delimiters until the next fragment.
         hold = 0
         if not self.stopped:
@@ -259,7 +292,7 @@ class Channels:
                     return
                 head = head.removeprefix("<|start|>").removeprefix("assistant").strip()
                 if head and not head.startswith("to="):
-                    fail("invalid recipient header")
+                    raise BadOutput("invalid recipient header")
                 self.recipient = head[3:] if head else "user"
                 self.buffer = tail
             # Tool parameters can contain arbitrary text. Only native
@@ -284,7 +317,7 @@ class Channels:
                 return
             marker += sep
             if marker not in self.boundaries:
-                fail("unexpected control token")
+                raise BadOutput("unexpected control token")
             self.buffer = self.buffer[:boundary.start()]
             self.body(True)
             self.buffer, self.recipient = rest, None
@@ -300,6 +333,6 @@ class Channels:
             self.message["tool_calls"] = self.calls
             self.message["content"] = self.message["content"] or None
         if self.policy.required and not self.calls and self.stopped:
-            fail("model did not produce the required tool call")
+            raise BadOutput("model did not produce the required tool call")
         reason = "tool_calls" if self.calls else "stop"
         return self.message, reason if self.stopped else "length"

@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from glimmer_serve import ChatFormat, EFFORTS
 
 
-from glimmer_protocol import Channels, Policy
+from glimmer_protocol import BadOutput, Channels, Policy
 
 TOOLS = [dict(type="function", function=dict(name=name, parameters=dict(
     type="object", properties=dict(code=dict(type="string"), n=dict(type="integer")))))
@@ -19,6 +19,41 @@ CALL = ('<atem:function_calls>\n<atem:invoke name="check">\n'
         '<atem:parameter name="text"> a\nb & < </atem:parameter>\n'
         '<atem:parameter name="data">[true, null]</atem:parameter>\n'
         '</atem:invoke>\n</atem:function_calls>')
+
+
+class CallNameTest(unittest.TestCase):
+    def name(self, written, to="check"):
+        ch = Channels(Policy(dict(tools=TOOLS)), lambda d: None)
+        ch.feed(f" to={to}<|message|>" + CALL.replace('name="check"', f'name="{written}"') + "<|eot|>")
+        return ch.finish()[0]["tool_calls"][0]["function"]["name"]
+
+    def test_namespaced_name_runs_the_addressed_tool(self):
+        self.assertEqual(self.name("check.check"), "check")
+        self.assertEqual(self.name("check.check", to="check.check"), "check")
+
+    def test_other_tool_is_refused_without_leaking_text(self):
+        for written in ("other", "check.other", "recheck"):
+            with self.assertRaises(BadOutput) as caught:
+                self.name(written)
+            self.assertNotIn("a\nb", caught.exception.detail)
+            self.assertIn('name="code"', caught.exception.detail)
+        with self.assertRaises(BadOutput):
+            self.name("check", to="missing.tool")
+
+
+class DuplicateParameterTest(unittest.TestCase):
+    def call(self, extra):
+        ch = Channels(Policy(dict(tools=TOOLS)), lambda d: None)
+        body = CALL.replace('</atem:invoke>', extra + '\n</atem:invoke>')
+        ch.feed(" to=check<|message|>" + body + "<|eot|>")
+        return json.loads(ch.finish()[0]["tool_calls"][0]["function"]["arguments"])
+
+    def test_identical_repeat_is_kept_once(self):
+        self.assertEqual(self.call('<atem:parameter name="n">7</atem:parameter>')["n"], 7)
+
+    def test_conflicting_repeat_blames_the_model(self):
+        with self.assertRaises(BadOutput):
+            self.call('<atem:parameter name="n">8</atem:parameter>')
 
 
 class FormatTest(unittest.TestCase):

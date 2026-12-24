@@ -20,7 +20,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 from tokenizers.decoders import DecodeStream
 
-from glimmer_protocol import Channels, Policy, fail, history
+from glimmer_protocol import BadOutput, Channels, Policy, fail, history
 
 MODEL = os.environ.get("GLIMMER_MODEL_NAME") or "muse-glimmer"
 EFFORTS = ("low", "medium", "high", "xhigh")
@@ -341,11 +341,13 @@ class Handler(BaseHTTPRequestHandler):
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
-            self.server.runner.note(f"rejected {exc}")
+            # 502 marks a malformed generation: clients retry it, and an unseeded retry samples a new reply.
+            code = 502 if isinstance(exc, BadOutput) else 400
+            self.server.runner.note(f"rejected {code} {exc} {getattr(exc, 'detail', '')}".rstrip())
             if started:
-                event(dict(error=dict(message=str(exc), code=400)))
+                event(dict(error=dict(message=str(exc), code=code)))
                 return event(None)
-            return self.error(400, str(exc))
+            return self.error(code, str(exc))
         except (RuntimeError, OSError) as exc:
             if started:
                 return
