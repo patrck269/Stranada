@@ -23,6 +23,10 @@
 #include <climits>
 #include <omp.h>
 #include <exception>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #ifdef _WIN32
 #include <cstdio>
@@ -222,56 +226,54 @@ struct Layer {l::Weight q,k,v,gate,o,g,u,down;};
 struct Rank: t::Linear {
     int id,n,na,split=1,subgroup=8,tile=64,blocks=8;
     int head_rows=0;
-    bool collect_logits=false;
     // Absolute prompt rows, layer-major inside each host page. The two
     // local rings wrap independently and decode can overwrite both
     // completely. The global rows let another conversation use the card.
     // Conversations with a common prefix share its pages.
     using Page=Conversations::Page;
-    vector<Page> history;
     static constexpr int draft_bytes=d::K*sizeof(B);
     int row_bytes()const{return cfg.heads==32?512:256;}
     int global_bytes()const{return cfg.heads==32?160:80;}
     size_t page_bytes()const{return size_t(d::W)*(78*row_bytes()+10*draft_bytes+26*global_bytes());}
     // Pages this rank must allocate to save rows [from,to).
     int new_pages(int from,int to)const{
-        int count=(to+d::W-1)/d::W-int(history.size());
-        if(from%d::W&&history[from/d::W].use_count()>1)count++;
+        int count=(to+d::W-1)/d::W-int(on->history.size());
+        if(from%d::W&&on->history[from/d::W].use_count()>1)count++;
         return std::max(count,0);
     }
     // f(device array, slots in its ring or 0, bytes per row), in page order.
     template<class F> void arrays(bool ring,bool global,F f){
         for(int i=0;i<52;i++)if(i%4!=3){
-            f(ring?w.keys[i]:nullptr,t::ring,row_bytes());
-            f(ring?w.values[i]:nullptr,t::ring,row_bytes());
+            f(ring?on->w.keys[i]:nullptr,t::ring,row_bytes());
+            f(ring?on->w.values[i]:nullptr,t::ring,row_bytes());
         }
         for(int i=0;i<5;i++){
-            f(ring?cache[i].key:nullptr,d::W,draft_bytes);
-            f(ring?cache[i].value:nullptr,d::W,draft_bytes);
+            f(ring?on->cache[i].key:nullptr,d::W,draft_bytes);
+            f(ring?on->cache[i].value:nullptr,d::W,draft_bytes);
         }
         for(int i=3;i<52;i+=4){
-            f(global?w.keys[i]:nullptr,0,global_bytes());
-            f(global?w.values[i]:nullptr,0,global_bytes());
+            f(global?on->w.keys[i]:nullptr,0,global_bytes());
+            f(global?on->w.values[i]:nullptr,0,global_bytes());
         }
     }
     void transfer(int from,int to,bool restore,bool ring=true,bool global=true){
         while(from<to){
             int page=from/d::W,off=from%d::W;
             int count=std::min({to-from,d::W-off,ring?t::ring-from%t::ring:d::W});
-            if(int(history.size())<=page){
-                require(!restore&&page==int(history.size()),"missing prompt page");
-                history.emplace_back(new char[page_bytes()]);
-            }else if(!restore&&history[page].use_count()>1){
+            if(int(on->history.size())<=page){
+                require(!restore&&page==int(on->history.size()),"missing prompt page");
+                on->history.emplace_back(new char[page_bytes()]);
+            }else if(!restore&&on->history[page].use_count()>1){
                 // Another conversation continues differently from here.
                 Page copy(new char[page_bytes()]);
                 size_t base=0;
                 arrays(false,false,[&](void*,int,int bytes){
-                    std::memcpy(copy.get()+base,history[page].get()+base,size_t(off)*bytes);
+                    std::memcpy(copy.get()+base,on->history[page].get()+base,size_t(off)*bytes);
                     base+=size_t(d::W)*bytes;
                 });
-                history[page]=std::move(copy);
+                on->history[page]=std::move(copy);
             }
-            char* base=history[page].get();
+            char* base=on->history[page].get();
             arrays(ring,global,[&](void* device,int slots,int bytes){
                 if(device){
                     auto gpu=static_cast<char*>(device)+size_t(slots?from%slots:from)*bytes;
@@ -296,8 +298,6 @@ struct Rank: t::Linear {
     c::Wire wire=c::Wire::FP32;
     enum Mode {int8,mixed,bf16,qad} mode=int8;
     Arena mem;
-    std::unique_ptr<Arena> image_mem;
-    B* image=nullptr;
     Layer layers[52];
     int sim=env("GLIMMER_SIM_TP",0),sim_attn=env("GLIMMER_SIM_ATTN",sim);
     std::unique_ptr<prefill::Linear> wide;
@@ -310,22 +310,39 @@ struct Rank: t::Linear {
     std::map<string,l::Weight> draft_weights;
     cudaStream_t stream{};
     t::Config cfg{};
-    t::Workspace w{};
+    // One conversation on the card. `w` repeats the rank's shared workspace
+    // with its own state, KV and taps. Nothing else of a conversation stays
+    // on the card between two steps.
+    struct Lane {
+        t::Workspace w{};
+        d::Scratch *buf=nullptr;
+        d::State *state=nullptr;
+        d::Cache *cache=nullptr;
+        d::RoundOutput *out=nullptr,*host=nullptr;
+        int *proposed=nullptr,*chosen=nullptr,*picks=nullptr;  // pinned [M], pinned [M+1], device [M+1]
+        int *prompt=nullptr;
+        float *logits=nullptr;
+        bool collect_logits=false,sampled=false;
+        int limit=0;        // positions this request can reach
+        std::unique_ptr<Arena> image_mem;
+        B* image=nullptr;
+        vector<Page> history;
+        std::unique_ptr<t::Engine> engine;
+        std::unique_ptr<Graph> pre,early,tail,decode,finish;
+    };
+    vector<Lane> lanes;
+    Lane* on=nullptr;       // the lane that all calls below work on
+    Lane* joint[2]{};
+    void part(int k)override{on=joint[k];}
+    t::Workspace w{};       // shared arrays only
     d::Model model{};
     d::Ops ops{};
-    d::Scratch *buf=nullptr;
-    d::State *state=nullptr;
-    d::Cache *cache=nullptr;
-    d::RoundOutput *out=nullptr,*host=nullptr;
-    int *proposed=nullptr,*chosen=nullptr,*picks=nullptr;  // pinned [M], pinned [M+1], device [M+1]
     B *concat;
-    float *sum,*tmp,*logits;
+    float *sum,*tmp;
     d::Candidate *hits;
-    int *prompt,*halves;
+    int *halves;
     size_t size;
     void *scratch;
-    std::unique_ptr<t::Engine> engine;
-    std::unique_ptr<Graph> pre,early,tail,decode,finish;
     void use(){CU(cudaSetDevice(id));}
     // External events are diagnostic only. Do not time throughput with them.
     bool profiling=false;
@@ -357,12 +374,10 @@ struct Rank: t::Linear {
             cerr<<"\n";
         }
     }
-    ~Rank(){cudaSetDevice(id);clear_trace();cudaStreamDestroy(stream);cudaFreeHost(host);cudaFreeHost(proposed);cudaFreeHost(chosen);}
-    Rank(Mesh& mesh,int i,const Weights& wt,const Weights& dr,int capacity):id(i),n(mesh.nr),na(mesh.na){
+    ~Rank(){cudaSetDevice(id);clear_trace();cudaStreamDestroy(stream);
+        for(auto& x:lanes){cudaFreeHost(x.host);cudaFreeHost(x.proposed);cudaFreeHost(x.chosen);}}
+    Rank(Mesh& mesh,int i,const Weights& wt,const Weights& dr,int capacity,int slots):id(i),n(mesh.nr),na(mesh.na),lanes(slots),on(lanes.data()){
         use();CU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
-        CU(cudaHostAlloc(&host,sizeof(*host),cudaHostAllocDefault));
-        CU(cudaHostAlloc(&proposed,d::M*sizeof(int),cudaHostAllocDefault));
-        CU(cudaHostAlloc(&chosen,(d::M+1)*sizeof(int),cudaHostAllocDefault));
         subgroup=env("GLIMMER_SG",8);split=env("GLIMMER_SPLIT",1);tile=env("GLIMMER_TILE",0);
         tune=env("GLIMMER_TUNE",1);canonical=env("GLIMMER_CANONICAL",1);blocks=env("GLIMMER_BLOCKS",8);rsag=env("GLIMMER_RSAG",0);
         fuse_sum=n>1&&mesh.all.direct()&&env("GLIMMER_SUM_NORM",1)&&!getenv("GLIMMER_STRICT_FP32");
@@ -377,7 +392,6 @@ struct Rank: t::Linear {
         if(batch>128){
             string method=getenv("GLIMMER_PP_METHOD")?getenv("GLIMMER_PP_METHOD"):"exact";
             select_method(method,env("GLIMMER_PP_TILE",0));
-            w.cursor=mem.alloc<int>(1);
         }
         dp=n==1?1:env("GLIMMER_DRAFT_TP",1);
         require(dp==1||dp==2,"invalid draft TP");
@@ -423,36 +437,52 @@ struct Rank: t::Linear {
             a.u=proj("mlp.up",id*ff,ff,0,H);
             auto norm=[&](string p){return mem.tensor(wt,root+p+"_layernorm.weight");};
             cfg.layers[j]={norm("input"),norm("post_attention"),norm("pre_feedforward"),norm("post_feedforward")};
-            size_t bytes=(j%4==3?size_t(capacity)*80:t::ring*256)*kv/128;
-            w.keys[j]=mem.alloc<char>(bytes);w.values[j]=mem.alloc<char>(bytes);
         }
         auto b=[&](int k){return mem.alloc<B>(batch*k);};
-        w.state=mem.alloc<t::State>(1);w.res=b(H);w.branch=b(H);w.x=b(std::max(ff,H));
-        w.q=b(q);w.k=b(kv);w.v=b(kv);w.gate=b(q);w.g=b(ff);w.up=b(ff);w.taps=b(5*H);
+        w.cursor=mem.alloc<int>(1);w.res=b(H);w.branch=b(H);w.x=b(std::max(ff,H));
+        w.q=b(q);w.k=b(kv);w.v=b(kv);w.gate=b(q);w.g=b(ff);w.up=b(ff);
         w.z={mem.alloc<signed char>(batch*I),mem.alloc<half>(batch),mem.alloc<int>(batch*80),mem.alloc<float>(batch),0};
 
         concat=b(std::max({ff*2,q*2+kv*2,5*H}));
         sum=mem.alloc<float>(batch*H);tmp=mem.alloc<float>(batch*H);
-        logits=mem.alloc<float>(16*V/n);hits=mem.alloc<d::Candidate>(16);
-        prompt=mem.alloc<int>(capacity);halves=mem.alloc<int>(batch*4);
-        buf=mem.alloc<d::Scratch>(1);state=mem.alloc<d::State>(1);
-        cache=mem.alloc<d::Cache>(5);out=mem.alloc<d::RoundOutput>(1);picks=mem.alloc<int>(d::M+1);
+        hits=mem.alloc<d::Candidate>(16);
+        halves=mem.alloc<int>(batch*4);
         size=(batch>128?132ULL:80ULL)<<20;
         scratch=mem.alloc<char>(size);
         CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
         init_draft(dr);
         require(cfg.chunk==128||cfg.chunk==256||cfg.chunk==512||cfg.chunk==1024,"attention chunk");
+        // Global attention over a long context takes the rows of a 128-row
+        // block in turns, so its split workspace covers only 32 of them.
         int splits=(std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk;
-        size_t partials=size_t(batch)*cfg.heads*splits;
+        int local=(t::ring-1+2*(cfg.chunk-1))/cfg.chunk;
+        int rows=capacity>32768&&batch==128?32:batch;
+        size_t partials=size_t(cfg.heads)*std::max(rows*splits,batch*local);
+        cfg.partials=partials;
+        for(auto& x:lanes){
+            CU(cudaHostAlloc(&x.host,sizeof(*x.host),cudaHostAllocDefault));
+            CU(cudaHostAlloc(&x.proposed,d::M*sizeof(int),cudaHostAllocDefault));
+            CU(cudaHostAlloc(&x.chosen,(d::M+1)*sizeof(int),cudaHostAllocDefault));
+            x.w=w;
+            for(int j=0;j<52;++j){
+                size_t bytes=(j%4==3?size_t(capacity)*80:t::ring*256)*kv/128;
+                x.w.keys[j]=mem.alloc<char>(bytes);x.w.values[j]=mem.alloc<char>(bytes);
+            }
+            x.w.state=mem.alloc<t::State>(1);x.w.taps=b(5*H);
+            x.buf=mem.alloc<d::Scratch>(1);x.state=mem.alloc<d::State>(1);
+            x.cache=mem.alloc<d::Cache>(5);x.out=mem.alloc<d::RoundOutput>(1);x.picks=mem.alloc<int>(d::M+1);
+            x.logits=mem.alloc<float>(16*V/n);x.prompt=mem.alloc<int>(capacity);
+        }
         if(capacity>32768){
-            // Check each rank after packing, before allocating the large
-            // split workspace. Leave room for graph instantiation.
+            // Check each rank after packing, before allocating the split
+            // workspace. Leave room for graph instantiation.
             size_t available,total;
             CU(cudaMemGetInfo(&available,&total));
             require(available>=partials*sizeof(t::Partial)+(256ULL<<20),
                     "insufficient free VRAM on rank "+std::to_string(id)+", lower --max-context");
         }
         w.partial=mem.alloc<t::Partial>(partials);
+        for(auto& x:lanes)x.w.partial=w.partial;
         cerr<<"rank "<<id<<" device bytes "<<mem.bytes<<"\n";
     }
     void select_method(string method,int width){
@@ -559,17 +589,17 @@ struct Rank: t::Linear {
             mark("head");j.w[0]=head;j.base_id=id*head.l.n;
             if(m>=3){
                 // Sampled requests read every verified row's soft-capped scores.
-                if(teacher||save||collect_logits)j.out=logits;
+                if(teacher||save||on->collect_logits)j.out=on->logits;
                 j.head=l::Head::greedy;j.top=reinterpret_cast<l::Hit*>(hits);
                 run(j,st);
             }else{
-                j.out=logits;run(j,st);
-                greedy<<<m,1024,0,st>>>(logits,hits,head.l.n,j.base_id);
-                if(collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(logits,m*head.l.n);
+                j.out=on->logits;run(j,st);
+                greedy<<<m,1024,0,st>>>(on->logits,hits,head.l.n,j.base_id);
+                if(on->collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(on->logits,m*head.l.n);
             }
             if(n>1){mark("comm");c::merge(full,hits,hits,false,st);}
             mark("commit");
-            get_ids<<<1,m,0,st>>>(hits,buf->target);
+            get_ids<<<1,m,0,st>>>(hits,on->buf->target);
             return;
         }
         auto& a=layers[i];
@@ -670,60 +700,83 @@ struct Rank: t::Linear {
     static cudaError_t verify(void *u,const d::State*,const int *ids,int*,B*,cudaStream_t st){
         auto& r=*(Rank*)u;
         lookup<<<16,512,0,st>>>(r.embedding,ids,r.w.res,nullptr);
-        r.engine->shadow(16,st);return cudaGetLastError();
+        r.on->engine->shadow(16,st);return cudaGetLastError();
     }
     static cudaError_t publish(void *u,const d::State *s,cudaStream_t st){
-        ((Rank*)u)->engine->commit(&s->commit_k,st);return cudaGetLastError();
+        ((Rank*)u)->on->engine->commit(&s->commit_k,st);return cudaGetLastError();
     }
     void prefill(int rows,bool last,bool with_draft,int pad=0){
-        lookup<<<rows,512,0,stream>>>(embedding,prompt,w.res,w.state);
-        if(image)scatter_image<<<rows,512,0,stream>>>(prompt,w.state,image,w.res);
+        lookup<<<rows,512,0,stream>>>(embedding,on->prompt,w.res,on->w.state);
+        if(on->image)scatter_image<<<rows,512,0,stream>>>(on->prompt,on->w.state,on->image,w.res);
         skip_head=!last||directed;
         head_rows=rows-pad;
-        engine->shadow(rows,stream);engine->commit(rows-pad-1,stream);
+        on->engine->shadow(rows,stream);on->engine->commit(rows-pad-1,stream);
         head_rows=0;
         skip_head=false;
-        if(directed&&last)teacher_ids<<<1,16,0,stream>>>(state,prompt,buf->target);
-        advance_prompt<<<1,1,0,stream>>>(state,rows,last?buf->target:nullptr);
+        if(directed&&last)teacher_ids<<<1,16,0,stream>>>(on->state,on->prompt,on->buf->target);
+        advance_prompt<<<1,1,0,stream>>>(on->state,rows,last?on->buf->target:nullptr);
         mark("fc_kv");
         if(with_draft&&rows>16)
-            CU(d::prefix(model,ops,state,w.taps,cache,rows,concat,w.branch,w.x,w.g,w.up,stream));
-        else if(!last&&with_draft)CU(d::append(model,ops,state,w.taps,cache,buf,stream));
-        if(pad)trim_prefix<<<dim3(pad,5),256,0,stream>>>(state,cache,w.state,pad,with_draft);
+            CU(d::prefix(model,ops,on->state,on->w.taps,on->cache,rows,concat,w.branch,w.x,w.g,w.up,stream));
+        else if(!last&&with_draft)CU(d::append(model,ops,on->state,on->w.taps,on->cache,on->buf,stream));
+        if(pad)trim_prefix<<<dim3(pad,5),256,0,stream>>>(on->state,on->cache,on->w.state,pad,with_draft);
         CU(cudaGetLastError());
     }
-    // Draft 16 rows and run the target over them without committing.
-    void propose_verify(){
+    void propose(){
         if(proposal<0){
-            CU(d::append(model,ops,state,w.taps,cache,buf,stream));
-            CU(d::draft16(model,ops,state,cache,buf,stream));
+            CU(d::append(model,ops,on->state,on->w.taps,on->cache,on->buf,stream));
+            CU(d::draft16(model,ops,on->state,on->cache,on->buf,stream));
         }else{
             d::Proposal plan{static_cast<float*>(scratch),dp==2?&draft_group:nullptr,
                              bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
-            CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
+            CU(d::propose(model,ops,on->state,on->w.taps,on->cache,on->buf,plan,stream));
         }
         mark("verify");
+    }
+    // Draft 16 rows and run the target over them without committing.
+    void propose_verify(){
+        propose();
         if(directed){
             // Acceptance on a fixed trajectory. Every row that can be
             // committed has the same input as the proposal. No LM head.
-            lookup<<<16,512,0,stream>>>(embedding,prompt,w.res,w.state);
-            skip_head=true;engine->shadow(16,stream);skip_head=false;
-            teacher_ids<<<1,16,0,stream>>>(state,prompt,buf->target);
-        }else CU(verify(this,state,buf->ids,buf->target,w.taps,stream));
+            lookup<<<16,512,0,stream>>>(embedding,on->prompt,w.res,on->w.state);
+            skip_head=true;on->engine->shadow(16,stream);skip_head=false;
+            teacher_ids<<<1,16,0,stream>>>(on->state,on->prompt,on->buf->target);
+        }else CU(verify(this,on->state,on->buf->ids,on->buf->target,on->w.taps,stream));
     }
     void round(bool serial){
         mark(serial?"verify":"draft");
         if(serial){
-            lookup<<<1,512,0,stream>>>(embedding,&state->anchor,w.res,nullptr);
-            engine->shadow(1,stream);engine->commit(0,stream);
-            advance_serial<<<1,1,0,stream>>>(state,buf->target,out);
+            lookup<<<1,512,0,stream>>>(embedding,&on->state->anchor,w.res,nullptr);
+            on->engine->shadow(1,stream);on->engine->commit(0,stream);
+            advance_serial<<<1,1,0,stream>>>(on->state,on->buf->target,on->out);
         }else{
             propose_verify();
-            d::commit(state,buf->ids,buf->target,out,stream);
-            CU(publish(this,state,stream));
+            commit_drafted();
         }
         CU(cudaGetLastError());
-        CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
+        CU(cudaMemcpyAsync(on->host,on->out,sizeof(*on->out),cudaMemcpyDeviceToHost,stream));
+        mark("end");
+    }
+    void commit_drafted(){
+        d::commit(on->state,on->buf->ids,on->buf->target,on->out,stream);
+        CU(publish(this,on->state,stream));
+    }
+    // One drafted round for two lanes. The target reads its weights once for
+    // both; drafts, attention, heads and commits stay per lane.
+    void round_joint(Lane& a,Lane& b){
+        joint[0]=&a;joint[1]=&b;
+        for(auto x:joint){on=x;mark("draft");propose();}
+        for(int k=0;k<2;k++)
+            lookup<<<16,512,0,stream>>>(embedding,joint[k]->buf->ids,w.res+k*16*H,nullptr);
+        t::Engine::shadow(*a.engine,*b.engine,stream);
+        for(auto x:joint){
+            on=x;
+            if(!x->sampled)commit_drafted();
+            CU(cudaGetLastError());
+            if(x->sampled)CU(cudaMemcpyAsync(x->proposed,x->buf->ids,d::M*sizeof(int),cudaMemcpyDeviceToHost,stream));
+            else CU(cudaMemcpyAsync(x->host,x->out,sizeof(*x->out),cudaMemcpyDeviceToHost,stream));
+        }
         mark("end");
     }
     // Sampled speculation, first graph: proposal, verify and the drafted IDs.
@@ -731,15 +784,15 @@ struct Rank: t::Linear {
         mark("draft");
         propose_verify();
         CU(cudaGetLastError());
-        CU(cudaMemcpyAsync(proposed,buf->ids,d::M*sizeof(int),cudaMemcpyDeviceToHost,stream));
+        CU(cudaMemcpyAsync(on->proposed,on->buf->ids,d::M*sizeof(int),cudaMemcpyDeviceToHost,stream));
         mark("end");
     }
     // Second graph: commit the host's picks, already copied to picks.
     void sampled_commit(){
-        advance_sampled<<<1,1,0,stream>>>(state,picks,out);
-        CU(publish(this,state,stream));
+        advance_sampled<<<1,1,0,stream>>>(on->state,on->picks,on->out);
+        CU(publish(this,on->state,stream));
         CU(cudaGetLastError());
-        CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
+        CU(cudaMemcpyAsync(on->host,on->out,sizeof(*on->out),cudaMemcpyDeviceToHost,stream));
     }
     // The first `on_card` cached rows are already in the global KV.
     void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0,int on_card=0){
@@ -752,22 +805,27 @@ struct Rank: t::Linear {
         require(wire_name=="fp32"||wire_name=="bf16","bad wire");
         wire=wire_name=="bf16"?c::Wire::BF16:c::Wire::FP32;
         require(!sim||mode==mixed,"simulated TP requires mix");
-        cfg.bucket=allocation;
+        on->limit=allocation;
         if(!teacher&&env("GLIMMER_BUCKETS",1))
-            cfg.bucket=std::min(allocation,int(ids.size())+tokens+16);
+            on->limit=std::min(allocation,int(ids.size())+tokens+16);
         cfg.wide_a8=mode==mixed&&pp_rows=="a8";
         cfg.no_quant=mode==bf16;cfg.no_row_quant=mode==mixed||mode==bf16;
-        engine=std::make_unique<t::Engine>(cfg,w,*this);
+        reach(on->limit);
         d::State init{0,cached,0,tokens-1,0,0};
-        CU(cudaMemcpy(state,&init,sizeof(init),cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(on->state,&init,sizeof(init),cudaMemcpyHostToDevice));
         t::State target{cached,0,0,0};
-        CU(cudaMemcpy(w.state,&target,sizeof(target),cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(on->w.state,&target,sizeof(target),cudaMemcpyHostToDevice));
         if(cached)transfer(std::max(0,cached-d::W),cached,true,true,false);
         if(on_card<cached)transfer(on_card,cached,true,false,true);
-        if(save)CU(cudaMemset(cache,0,5*sizeof(d::Cache)));
-        CU(cudaMemcpy(prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
+        if(save)CU(cudaMemset(on->cache,0,5*sizeof(d::Cache)));
+        CU(cudaMemcpy(on->prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
         CU(cudaDeviceSynchronize());
-        pre.reset();early.reset();tail.reset();decode.reset();finish.reset();clear_trace();
+        on->pre.reset();on->early.reset();on->tail.reset();on->decode.reset();on->finish.reset();clear_trace();
+    }
+    // Graphs captured from here on cover positions below `positions`.
+    void reach(int positions){
+        cfg.bucket=positions;
+        on->engine=std::make_unique<t::Engine>(cfg,on->w,*this);
     }
     template<class Fn> void capture(std::unique_ptr<Graph>& g,Fn fn){
         use();g=std::make_unique<Graph>();
@@ -776,12 +834,12 @@ struct Rank: t::Linear {
     void sync(){use();CU(cudaStreamSynchronize(stream));}
     int anchor(){
         use();int v;
-        CU(cudaMemcpy(&v,&state->anchor,4,cudaMemcpyDeviceToHost));return v;
+        CU(cudaMemcpy(&v,&on->state->anchor,4,cudaMemcpyDeviceToHost));return v;
     }
     void validate(int expected){
         use();t::State a;d::State b;
-        CU(cudaMemcpy(&a,w.state,sizeof(a),cudaMemcpyDeviceToHost));
-        CU(cudaMemcpy(&b,state,sizeof(b),cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(&a,on->w.state,sizeof(a),cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(&b,on->state,sizeof(b),cudaMemcpyDeviceToHost));
         require(!a.error&&!a.pending&&a.pos==b.pos&&b.pos==expected,"commit state mismatch");
     }
 };
@@ -807,8 +865,16 @@ struct Case {
 struct Session {
     Mesh mesh;
     vector<std::unique_ptr<Rank>> ranks;
-    Session(int n,bool hybrid,const Weights& wt,const Weights& dr,int cap):mesh(n,hybrid){
-        for(int r=0;r<n;r++)ranks.emplace_back(std::make_unique<Rank>(mesh,r,wt,dr,cap));
+    Conversations parked;
+    std::mutex output;
+    // One whole line. The input thread answers too.
+    void say(const string& line){
+        std::lock_guard<std::mutex> lock(output);
+        cout<<line<<std::endl;
+    }
+    Session(int n,bool hybrid,const Weights& wt,const Weights& dr,int cap,int slots=1):mesh(n,hybrid),
+        parked(size_t(std::max(0,env("GLIMMER_PARK_MIB",32768)))<<20,slots){
+        for(int r=0;r<n;r++)ranks.emplace_back(std::make_unique<Rank>(mesh,r,wt,dr,cap,slots));
     }
     template<class F> void each(F fn){
         if(mesh.nr==1){ranks[0]->use();fn(*ranks[0]);return;}
@@ -847,15 +913,15 @@ struct Session {
                           (name.string()+"."+tag+".f32"),std::ios::binary);
         require(dst.good(),"teacher output directory");
         each([](Rank& a){
-            a.capture(a.pre,[&]{a.prefill(16,false,false);});
-            a.capture(a.decode,[&]{a.prefill(16,true,false);});
+            a.capture(a.on->pre,[&]{a.prefill(16,false,false);});
+            a.capture(a.on->decode,[&]{a.prefill(16,true,false);});
         });
         std::vector<float> data(16*V);
         int written=0;
         auto write_rows=[&](int start,int count){
             each([&](Rank& a){
                 int width=V/a.n;
-                CU(cudaMemcpy2DAsync(data.data()+a.id*width,V*4,a.logits+start*width,width*4,
+                CU(cudaMemcpy2DAsync(data.data()+a.id*width,V*4,a.on->logits+start*width,width*4,
                                      width*4,count,cudaMemcpyDeviceToHost,a.stream));
                 a.sync();
             });
@@ -870,15 +936,15 @@ struct Session {
                     &&env("GLIMMER_PP_PAD",1)?128-last:0;
             int tail=last==width||pad?0:(last-1)/16;
             last-=16*tail;
-            if(chunks)each([&](Rank& a){a.capture(a.early,[&]{a.prefill(width,false,false);});});
+            if(chunks)each([&](Rank& a){a.capture(a.on->early,[&]{a.prefill(width,false,false);});});
             for(int i=0;i<chunks+tail;i++)
-                each([&](Rank& a){CU((i<chunks?a.early:a.pre)->replay(a.stream));});
+                each([&](Rank& a){CU((i<chunks?a.on->early:a.on->pre)->replay(a.stream));});
             each([&](Rank& a){a.prefill(last+pad,true,false,pad);});
             write_rows(std::min(16,last)-1,1);
         }
         for(int i=first;i<total;i+=16){
             bool score=i+16>begin;
-            each([&](Rank& a){CU((score?a.decode:a.pre)->replay(a.stream));});
+            each([&](Rank& a){CU((score?a.on->decode:a.on->pre)->replay(a.stream));});
             if(!score)continue;
             int start=std::max(0,begin-i);
             write_rows(start,std::min(16,total-i)-start);
@@ -887,129 +953,170 @@ struct Session {
         require(dst.good()&&written==test.tokens,"teacher output size");
         cout<<name<<" "<<tag<<" rows="<<written<<std::endl;
     }
-    Conversations parked{size_t(std::max(0,env("GLIMMER_PARK_MIB",32768)))<<20};
-    void run(const Case& test,Options* options=nullptr){
-        bool resident=options!=nullptr;
-        bool sampling=resident&&options->temperature>0;
-        const char* audit=resident?getenv("GLIMMER_STDIO_LOGITS"):nullptr;
-        int cached=0,on_card=0;
-        if(resident){
-            auto found=parked.open(test.ids,options->image,options->reuse);
-            cached=found.cached;on_card=found.on_card;
-            for(size_t i=0;i<ranks.size();i++)
-                ranks[i]->history=found.pages.empty()?vector<Rank::Page>{}:std::move(found.pages[i]);
+    // One request, or one case of a plan, on one lane. `open`, each `prompt`
+    // step and each round leave the shared workspace free, so two turns can
+    // alternate. What runs in between never changes a turn's output.
+    struct Turn {
+        enum Phase {prompting,decoding,finished};
+        Session& s;
+        const int lane;
+        Case test;
+        std::unique_ptr<Options> options;   // none for a plan case
+        uint64_t id=0;                      // echoed in every line when tagged
+        bool tagged=false;
+        Phase phase=prompting;
+        bool waiting=false;                 // for the client's reply to a delta
+        bool stopped=false;                 // by the client
+
+        bool resident,sampling,directed,serial,graph,spec,images,keep=true,ended=false;
+        const char* audit;
+        int cached=0,p,batch,chunks,last,pad,tail,early,limit,live,saved,chunk=0,rounds=0;
+        int reached=0,captured=0;   // positions covered by the engine and the solo graph
+        vector<int> input,ids;
+        double origin,begin,started;
+        std::string path;
+        std::ofstream trace;
+        vector<float> scores;
+
+        Turn(Session& s,int lane,Case test,std::unique_ptr<Options> options={}):
+            s(s),lane(lane),test(std::move(test)),options(std::move(options)){}
+        template<class F> void each(F fn){
+            s.each([&](Rank& r){r.on=&r.lanes[lane];fn(r);});
         }
-        bool directed=ranks.front()->directed;
-        require(!directed||(mesh.nr==1&&test.mode=="graph"&&!getenv("GLIMMER_TEACHER")&&
-                int(test.ids.size())>test.tokens),"invalid acceptance replay");
-        if(getenv("GLIMMER_TEACHER"))return force(test);
-        require(!env("GLIMMER_PROFILE",0)||!env("GLIMMER_PP_PROFILE",0),"select one profiler");
-        bool serial=test.mode=="serial",graph=test.mode!="eager";
-        // Sampled requests on the drafted graph: sample each verified row exactly as serial would.
-        bool spec=sampling&&!serial;
-        require(!spec||graph,"sampled speculation needs graph mode");
-        int p=int(test.ids.size())-(directed?test.tokens:0),batch=ranks[0]->batch;
-        if(!directed)batch=std::min(batch,test.width?test.width:env("GLIMMER_PP_LIMIT",batch));
-        if(!test.pp_method.empty())each([&](Rank& r){
-            require(batch>128,"method override needs wide batch");
-            r.select_method(test.pp_method,test.pp_tile);
-        });
-        require(batch==16||batch==64||batch==128||batch==256||batch==512,"prefill limit");
-        int suffix=p-cached;
-        while(batch>128&&suffix<batch)batch/=2;
-        int chunks=(suffix-1)/batch,last=suffix-chunks*batch;
-        // Pack a short ragged tail into one causal 128-row block. Never
-        // overwrite a live draft-ring slot by speculatively padding it.
-        int pad=batch>128&&last>64&&last<128&&p+128-last<=std::min(d::W,ranks[0]->allocation)
-                &&env("GLIMMER_PP_PAD",1)?128-last:0;
-        int tail=last==batch||pad?0:(last-1)/16;
-        last-=16*tail;
-        int early=(!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
-        auto input=test.ids;
-        if(pad)input.resize(input.size()+pad,200018);
-        if(directed)input.resize(input.size()+16,200018);
-        cerr<<"case "<<test.topology<<" "<<test.mode<<" "<<test.precision<<" "<<test.wire<<" "<<test.path<<" p="<<p<<"\n";
-        double origin=now();
-        bool images=resident&&options->image_rows&&
-            std::any_of(input.begin()+cached,input.end(),[](int id){return id<0;});
-        each([&](Rank& r){
-            r.collect_logits=sampling||audit;
-            r.reset(input,test.tokens,test.precision,test.wire,cached,on_card);
-            r.image_mem.reset();
-            r.image=nullptr;
-            if(images){
-                r.image_mem=std::make_unique<Arena>();
-                r.image=r.image_mem->alloc<B>(size_t(batch)*H);
+        Rank& first_rank(){
+            auto& r=*s.ranks[0];
+            r.on=&r.lanes[lane];
+            return r;
+        }
+        void open(){
+            resident=bool(options);
+            sampling=resident&&options->temperature>0;
+            audit=resident?getenv("GLIMMER_STDIO_LOGITS"):nullptr;
+            int on_card=0;
+            if(resident){
+                auto found=s.parked.open(lane,test.ids,options->image,options->reuse);
+                cached=found.cached;on_card=found.on_card;
+                for(size_t i=0;i<s.ranks.size();i++)
+                    s.ranks[i]->lanes[lane].history=found.pages.empty()?vector<Rank::Page>{}:std::move(found.pages[i]);
             }
-        });
+            restored=cached-on_card;
+            directed=s.ranks.front()->directed;
+            require(!directed||(s.mesh.nr==1&&test.mode=="graph"&&int(test.ids.size())>test.tokens),"invalid acceptance replay");
+            require(!env("GLIMMER_PROFILE",0)||!env("GLIMMER_PP_PROFILE",0),"select one profiler");
+            serial=test.mode=="serial";graph=test.mode!="eager";
+            // Sampled requests on the drafted graph: sample each verified row exactly as serial would.
+            spec=sampling&&!serial;
+            require(!spec||graph,"sampled speculation needs graph mode");
+            p=int(test.ids.size())-(directed?test.tokens:0);batch=s.ranks[0]->batch;
+            if(!directed)batch=std::min(batch,test.width?test.width:env("GLIMMER_PP_LIMIT",batch));
+            if(!test.pp_method.empty())each([&](Rank& r){
+                require(batch>128,"method override needs wide batch");
+                r.select_method(test.pp_method,test.pp_tile);
+            });
+            require(batch==16||batch==64||batch==128||batch==256||batch==512,"prefill limit");
+            int suffix=p-cached;
+            while(batch>128&&suffix<batch)batch/=2;
+            chunks=(suffix-1)/batch;last=suffix-chunks*batch;
+            // Pack a short ragged tail into one causal 128-row block. Never
+            // overwrite a live draft-ring slot by speculatively padding it.
+            pad=batch>128&&last>64&&last<128&&p+128-last<=std::min(d::W,s.ranks[0]->allocation)
+                    &&env("GLIMMER_PP_PAD",1)?128-last:0;
+            tail=last==batch||pad?0:(last-1)/16;
+            last-=16*tail;
+            early=(!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
+            input=test.ids;
+            if(pad)input.resize(input.size()+pad,200018);
+            if(directed)input.resize(input.size()+16,200018);
+            cerr<<"case "<<test.topology<<" "<<test.mode<<" "<<test.precision<<" "<<test.wire<<" "<<test.path<<" p="<<p<<"\n";
+            origin=now();
+            images=resident&&options->image_rows&&
+                std::any_of(input.begin()+cached,input.end(),[](int id){return id<0;});
+            each([&](Rank& r){
+                r.on->collect_logits=sampling||audit;
+                r.on->sampled=spec;
+                r.reset(input,test.tokens,test.precision,test.wire,cached,on_card);
+                r.on->image_mem.reset();
+                r.on->image=nullptr;
+                if(images){
+                    r.on->image_mem=std::make_unique<Arena>();
+                    r.on->image=r.on->image_mem->template alloc<B>(size_t(batch)*H);
+                }
+            });
+            // Compile only the partitions reachable in the current interval.
+            // Shrinking the grid does not change split boundaries or cache indices.
+            limit=s.ranks[0]->lanes[lane].limit;
+            live=bucket(p+16);
+            each([&](Rank& r){
+                if(early)r.capture(r.on->early,[&]{r.prefill(batch,false,false);});
+                if(chunks>early)r.capture(r.on->pre,[&]{r.prefill(batch,false,resident||!serial);});
+                if(tail)r.capture(r.on->tail,[&]{r.prefill(16,false,resident||!serial);});
+            });
+            if(graph)capture_round();
+            if(const char* path=getenv("GLIMMER_AUDIT")){
+                require(s.mesh.nr==1&&!serial,"draft audit needs a single draft rank");
+                trace.exceptions(std::ios::badbit|std::ios::failbit);
+                trace.open(std::filesystem::path(path)/(std::filesystem::path(test.path).stem().string()+".bin"),std::ios::binary);
+            }
+            begin=now();
+            if(s.mesh.nr>1)cerr<<"captured; prefill "<<chunks<<" full chunks + "<<last<<" rows\n";
+            saved=cached;
+        }
+        int bucket(int need)const{
+            if(!graph||directed||!env("GLIMMER_BUCKETS",1))return limit;
+            return std::min(limit,need<=512?512:need<=1024?1024:need<=2048?2048:limit);
+        }
+        void reach(){
+            if(reached==live)return;
+            each([&](Rank& r){r.reach(live);});
+            reached=live;
+        }
+        void capture_round(){
+            reach();
+            each([&](Rank& r){
+                r.clear_trace();
+                r.profiling=env("GLIMMER_PROFILE",0)>(r.id?1:0);
+                if(spec){
+                    r.capture(r.on->decode,[&]{r.sampled_verify();});
+                    r.capture(r.on->finish,[&]{r.sampled_commit();});
+                }else r.capture(r.on->decode,[&]{r.round(serial);});
+                r.profiling=false;
+            });
+            captured=live;
+        }
         // The rows stay in host memory; upload the ones the next chunk reads.
         // On the rank's stream: ordered after the previous chunk's reads and before this one's.
-        auto load_images=[&](int start,int rows){
+        void load_images(int start,int rows){
             if(!images)return;
             for(int i=start;i<start+rows;){
                 if(input[i]>=0){++i;continue;}
                 int first=i;
                 while(i<start+rows&&input[i]<0)++i;
                 each([&](Rank& r){
-                    CU(cudaMemcpyAsync(r.image+size_t(first-start)*H,options->image.data()+size_t(-1-input[first])*H,
+                    CU(cudaMemcpyAsync(r.on->image+size_t(first-start)*H,options->image.data()+size_t(-1-input[first])*H,
                                        size_t(i-first)*H*2,cudaMemcpyHostToDevice,r.stream));
                 });
             }
-        };
-        // Compile only the partitions reachable in the current interval.
-        // Shrinking the grid does not change split boundaries or cache indices.
-        int limit=ranks[0]->cfg.bucket;
-        auto bucket=[&](int need){
-            if(!graph||directed||!env("GLIMMER_BUCKETS",1))return limit;
-            return std::min(limit,need<=512?512:need<=1024?1024:need<=2048?2048:limit);
-        };
-        int live=bucket(p+16);
-        auto capture_decode=[&](Rank& r){
-            r.cfg.bucket=live;
-            r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
-            r.clear_trace();
-            r.profiling=env("GLIMMER_PROFILE",0)>(r.id?1:0);
-            if(spec){
-                r.capture(r.decode,[&]{r.sampled_verify();});
-                r.capture(r.finish,[&]{r.sampled_commit();});
-            }else r.capture(r.decode,[&]{r.round(serial);});
-            r.profiling=false;
-        };
-        each([&](Rank& r){
-            if(early)r.capture(r.early,[&]{r.prefill(batch,false,false);});
-            if(chunks>early)r.capture(r.pre,[&]{r.prefill(batch,false,resident||!serial);});
-            if(tail)r.capture(r.tail,[&]{r.prefill(16,false,resident||!serial);});
-            if(graph)capture_decode(r);
-        });
-        std::ofstream trace;
-        if(const char* path=getenv("GLIMMER_AUDIT")){
-            require(mesh.nr==1&&!serial,"draft audit needs a single draft rank");
-            trace.exceptions(std::ios::badbit|std::ios::failbit);
-            trace.open(std::filesystem::path(path)/(std::filesystem::path(test.path).stem().string()+".bin"),std::ios::binary);
         }
-        auto capture_taps=[&]{
+        void capture_taps(){
             if(trace.is_open()){
-                sync();
-                dump(trace,ranks.front()->w.taps,5*16*H);
+                s.sync();
+                s.dump(trace,first_rank().on->w.taps,5*16*H);
             }
-        };
-        double begin=now();
-        if(mesh.nr>1)cerr<<"captured; prefill "<<chunks<<" full chunks + "<<last<<" rows\n";
+        }
         // All supported widths divide the draft window. Copy each
         // complete window before the next chunk can wrap over it.
-        int saved=cached;
-        bool keep=true;
-        auto snapshot=[&](int end){
+        void snapshot(int end){
             // Synchronize all ranks before any blocking host copy.
-            sync();
+            s.sync();
             while(keep){
                 size_t need=0;
                 Conversations::Pages active;
-                for(auto& r:ranks){
+                for(auto& r:s.ranks){
+                    r->on=&r->lanes[lane];
                     need+=r->new_pages(saved,end)*r->page_bytes();
-                    active.push_back(r->history);
+                    for(auto& x:r->lanes)active.push_back(x.history);
                 }
-                parked.trim(active,need,ranks[0]->page_bytes());
+                s.parked.trim(active,need,s.ranks[0]->page_bytes());
                 active.clear();
                 try{
                     each([&](Rank& r){r.transfer(saved,end,false);});
@@ -1017,72 +1124,89 @@ struct Session {
                 }catch(const std::bad_alloc&){
                     // Host memory is short: give up other conversations first,
                     // then this one's reuse. The request itself goes on.
-                    if(!parked.drop_oldest())keep=false;
+                    if(!s.parked.drop_oldest())keep=false;
                 }
             }
             saved=end;
-        };
-        for(int i=0;i<chunks+tail;i++){
-            load_images(cached+std::min(i,chunks)*batch+std::max(0,i-chunks)*16,i<chunks?batch:16);
-            each([&](Rank& r){CU((i<early?r.early:i<chunks?r.pre:r.tail)->replay(r.stream));});
-            capture_taps();
-            int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
-            if(resident&&end-saved==d::W)snapshot(end);
-            if(i==0||i%8==7){sync();if(!i)mesh.verify();}
         }
-        sync();
-        load_images(p-last,last);
-        each([&](Rank& r){
-            r.profiling=!r.id&&env("GLIMMER_PP_PROFILE",0);
-            r.mark("verify");r.prefill(last+pad,true,resident||!serial,pad);
-            // Short tails normally enter the draft ring only in the next
-            // proposal. Materialize them even for a one-token response.
-            if(resident&&last+pad<=16)
-                CU(d::append(r.model,r.ops,r.state,r.w.taps,r.cache,r.buf,r.stream));
-            r.mark("end");
-            if(r.profiling){r.sync();r.stages();r.clear_trace();}
-            r.profiling=false;
-        });
-        sync();
-        capture_taps();
-        if(mesh.nr>1)cerr<<"prefill complete\n";
-        if(resident){
-            snapshot(p);
+        // The first `rows` rows of the prompt become a parked conversation.
+        void park(int rows){
+            snapshot(rows);
             vector<vector<Rank::Page>> pages;
-            for(auto& r:ranks){
-                if(keep)pages.push_back(std::move(r->history));
-                r->history.clear();
+            for(auto& r:s.ranks){
+                auto& history=r->lanes[lane].history;
+                if(keep)pages.push_back(std::move(history));
+                history.clear();
             }
-            parked.close(test.ids,std::move(options->image),std::move(pages));
+            s.parked.close(lane,{test.ids.begin(),test.ids.begin()+rows},std::move(options->image),std::move(pages));
         }
-        int first=ranks[0]->anchor();
-        each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});
-        mesh.verify();
-        double started=now();
-        std::string path;
-        if(const char *dir=ranks[0]->save){
-            path=(std::filesystem::path(dir)/std::filesystem::path(test.path).stem()).string()
-                 +"."+test.topology+"."+test.precision+"."+test.wire;
-            if(test.width)path+="."+std::to_string(test.width)+test.pp_method+std::to_string(test.pp_tile);
-            std::ofstream f(path+".f32",std::ios::binary);
-            require(f.good(),"prefill save directory");
-            for(auto& a:ranks){
-                a->use();
-                int width=V/a->n;
-                dump(f,a->logits+(std::min(16,last)-1)*width,width);
+        // One block of the prompt. The last one also gives the first token.
+        void prompt(){
+            if(chunk<chunks+tail){
+                int i=chunk++;
+                load_images(cached+std::min(i,chunks)*batch+std::max(0,i-chunks)*16,i<chunks?batch:16);
+                each([&](Rank& r){CU((i<early?r.on->early:i<chunks?r.on->pre:r.on->tail)->replay(r.stream));});
+                capture_taps();
+                int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
+                if(resident&&end-saved==d::W)snapshot(end);
+                if(resident||i==0||i%8==7){s.sync();if(!i)s.mesh.verify();}
+                if(stopped){
+                    // What has been read stays useful for a retry.
+                    park(end);
+                    started=now();
+                    report();
+                }
+                return;
             }
-            f.close();require(f.good(),"prefill output");
+            s.sync();
+            reach();
+            load_images(p-last,last);
+            each([&](Rank& r){
+                r.profiling=!r.id&&env("GLIMMER_PP_PROFILE",0);
+                r.mark("verify");r.prefill(last+pad,true,resident||!serial,pad);
+                // Short tails normally enter the draft ring only in the next
+                // proposal. Materialize them even for a one-token response.
+                if(resident&&last+pad<=16)
+                    CU(d::append(r.model,r.ops,r.on->state,r.on->w.taps,r.on->cache,r.on->buf,r.stream));
+                r.mark("end");
+                if(r.profiling){r.sync();r.stages();r.clear_trace();}
+                r.profiling=false;
+            });
+            s.sync();
+            capture_taps();
+            if(s.mesh.nr>1)cerr<<"prefill complete\n";
+            if(resident)park(p);
+            int first=first_rank().anchor();
+            each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});
+            s.mesh.verify();
+            started=now();
+            if(const char *dir=s.ranks[0]->save){
+                path=(std::filesystem::path(dir)/std::filesystem::path(test.path).stem()).string()
+                     +"."+test.topology+"."+test.precision+"."+test.wire;
+                if(test.width)path+="."+std::to_string(test.width)+test.pp_method+std::to_string(test.pp_tile);
+                std::ofstream f(path+".f32",std::ios::binary);
+                require(f.good(),"prefill save directory");
+                for(auto& a:s.ranks){
+                    a->use();
+                    int width=V/a->n;
+                    s.dump(f,a->lanes[lane].logits+(std::min(16,last)-1)*width,width);
+                }
+                f.close();require(f.good(),"prefill output");
+            }
+            first=select(std::min(16,last)-1,first);
+            ids={first};
+            phase=decoding;
+            emit(&first,1);
         }
-        vector<float> scores;
-        auto gather=[&](int row){
+        void gather(int row){
             scores.resize(V);
             each([&](Rank& r){
                 int width=V/r.n;
-                CU(cudaMemcpy(scores.data()+r.id*width,r.logits+row*width,
+                CU(cudaMemcpy(scores.data()+r.id*width,r.on->logits+row*width,
                               width*sizeof(float),cudaMemcpyDeviceToHost));
             });
-        };
-        auto select=[&](int row,int greedy_id){
+        }
+        int select(int row,int greedy_id){
             if(!sampling&&!(audit&&scores.empty()))return greedy_id;
             gather(row);
             if(audit&&!sampling){
@@ -1093,38 +1217,49 @@ struct Session {
             if(!sampling)return greedy_id;
             int selected=options->sample(scores);
             each([&](Rank& r){
-                CU(cudaMemcpyAsync(&r.state->anchor,&selected,sizeof(int),cudaMemcpyHostToDevice,r.stream));
+                CU(cudaMemcpyAsync(&r.on->state->anchor,&selected,sizeof(int),cudaMemcpyHostToDevice,r.stream));
                 r.sync();
             });
             return selected;
-        };
-        auto emit=[&](const int* data,int count){
-            if(!resident||!options->stream)return true;
-            cout<<"{\"delta\":[";
-            for(int i=0;i<count;i++)cout<<(i?",":"")<<data[i];
-            cout<<"]}"<<std::endl;
-            if(!options->feedback)return true;
-            string reply;
-            return read_stdio_line(std::cin,reply)&&reply=="next";
-        };
-        first=select(std::min(16,last)-1,first);
-        vector<int> ids{first};int rounds=0;
-        bool proceed=emit(&first,1);
-        while(proceed&&int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
+        }
+        std::string tag()const{return tagged?"\"id\":"+std::to_string(id)+",":"";}
+        void emit(const int* data,int count){
+            if(!resident||!options->stream)return;
+            std::ostringstream line;
+            line<<"{"<<tag()<<"\"delta\":[";
+            for(int i=0;i<count;i++)line<<(i?",":"")<<data[i];
+            line<<"]}";
+            waiting=options->feedback;
+            s.say(line.str());
+        }
+        // Joint rounds need the drafted graph and no per-round diagnostics.
+        bool shares()const{return graph&&!serial&&!directed&&!trace.is_open()&&!env("GLIMMER_PROFILE",0);}
+        bool more()const{
+            return !stopped&&!ended&&int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008;
+        }
+        void grow(){
             int need=p+int(ids.size())-1+(serial?1:16);
             if(need>live){
                 live=bucket(need);
                 require(live>=need,"decode capacity");
-                each(capture_decode);
             }
-            each([&](Rank& r){if(graph)CU(r.decode->replay(r.stream));else r.round(false);});
-            sync();
+        }
+        void round(){
+            grow();
+            if(graph&&captured!=live)capture_round();
+            each([&](Rank& r){if(graph)CU(r.on->decode->replay(r.stream));else r.round(false);});
+            s.sync();
+            complete();
+        }
+        // Host half of a round: sample, check and send the new tokens.
+        void complete(){
+            auto& lead=*first_rank().on;
             if(spec){
                 // Row i scores the token after anchor and drafts 1..i. Sample
                 // rows in order, one draw each, while the sample equals the
                 // draft. Stop at EOS or the output budget like the serial loop.
-                const int* draft=ranks[0]->proposed;
-                for(auto& r:ranks)require(std::equal(draft,draft+d::M,r->proposed),"TP draft mismatch");
+                const int* draft=lead.proposed;
+                for(auto& r:s.ranks)require(std::equal(draft,draft+d::M,r->lanes[lane].proposed),"TP draft mismatch");
                 int room=test.tokens-int(ids.size()),count=0;
                 int picked[d::M];
                 while(true){
@@ -1133,58 +1268,246 @@ struct Session {
                     if(v==200001||v==200008||count==room||count==d::M||v!=draft[count])break;
                 }
                 each([&](Rank& r){
-                    r.chosen[0]=count;
-                    std::copy(picked,picked+count,r.chosen+1);
-                    CU(cudaMemcpyAsync(r.picks,r.chosen,(count+1)*sizeof(int),cudaMemcpyHostToDevice,r.stream));
-                    CU(r.finish->replay(r.stream));
+                    r.on->chosen[0]=count;
+                    std::copy(picked,picked+count,r.on->chosen+1);
+                    CU(cudaMemcpyAsync(r.on->picks,r.on->chosen,(count+1)*sizeof(int),cudaMemcpyHostToDevice,r.stream));
+                    CU(r.on->finish->replay(r.stream));
                 });
-                sync();
-                auto& a=*ranks[0]->host;
+                s.sync();
+                auto& a=*lead.host;
                 require(a.count==count&&std::equal(picked,picked+count,a.emitted_ids),"sampled commit mismatch");
             }
             if(!rounds&&!path.empty()&&!serial&&!env("GLIMMER_PP_NO_KV",0)){
-                for(auto& r:ranks){
+                for(auto& r:s.ranks){
                     r->use();
                     std::ofstream f(path+"."+std::to_string(r->id)+".kv",std::ios::binary);
-                    dump(f,r->cache,5);
+                    s.dump(f,r->lanes[lane].cache,5);
                     f.close();require(f.good(),"draft KV output");
                 }
             }
             if(!rounds&&trace.is_open()){
-                auto &r=*ranks[0];
-                dump(trace,r.cache,5);
-                dump(trace,r.buf,1);
+                s.dump(trace,lead.cache,5);
+                s.dump(trace,lead.buf,1);
                 trace.close();
             }
-            if(!ranks[0]->trace.empty())ranks[0]->stages();
-            auto& a=*ranks[0]->host;
-            for(auto& r:ranks){
-                auto& b=*r->host;
+            if(!s.ranks[0]->trace.empty())s.ranks[0]->stages();
+            auto& a=*lead.host;
+            for(auto& r:s.ranks){
+                auto& b=*r->lanes[lane].host;
                 require(a.count>0&&a.count<=16&&a.count==b.count&&a.pos==b.pos&&
                        std::equal(a.emitted_ids,a.emitted_ids+a.count,b.emitted_ids),"TP result mismatch");
             }
             if(sampling&&!spec)a.emitted_ids[0]=select(0,a.emitted_ids[0]);
             ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
-            proceed=emit(a.emitted_ids,a.count);
-            ++rounds;if(!sampling&&a.stop_flag)break;
+            ++rounds;
+            if(!sampling&&a.stop_flag)ended=true;
+            emit(a.emitted_ids,a.count);
         }
-        double end=now();
-        each([&](Rank& r){r.validate(p+ids.size()-1);});mesh.verify();
-        if(directed){
-            require(int(ids.size())==test.tokens&&std::equal(ids.begin(),ids.end(),test.ids.begin()+p),
-                    "wrong teacher continuation");
-            cout<<"acceptance-only "<<test.path<<" steps="<<rounds<<" n="<<ids.size()
-                <<" tau="<<double(ids.size()-1)/rounds<<std::endl;
-            return;
+        void finish(){
+            double end=now();
+            each([&](Rank& r){r.validate(p+ids.size()-1);});s.mesh.verify();
+            if(directed){
+                require(int(ids.size())==test.tokens&&std::equal(ids.begin(),ids.end(),test.ids.begin()+p),
+                        "wrong teacher continuation");
+                cout<<"acceptance-only "<<test.path<<" steps="<<rounds<<" n="<<ids.size()
+                    <<" tau="<<double(ids.size()-1)/rounds<<std::endl;
+                phase=finished;
+                return;
+            }
+            report(end);
         }
-        double sec=end-started;
-        cout<<"{\"tp\":\""<<test.topology<<"\",\"mode\":\""<<test.mode<<"\",\"precision\":\""<<test.precision
-            <<"\",\"wire\":\""<<test.wire<<"\",\"prompt\":\""<<std::filesystem::path(test.path).filename().string()
-            <<"\",\"n\":"<<p<<",\"cached_tokens\":"<<cached<<",\"restored_tokens\":"<<cached-on_card<<",\"parked\":"<<parked.count()<<",\"parked_mib\":"<<(parked.bytes(ranks[0]->page_bytes())>>20)<<",\"draft_tp\":"<<ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)<<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
-            <<",\"tok_s\":"<<(sec>0?(ids.size()-1)/sec:0)<<",\"rounds\":"<<rounds<<",\"tau\":"<<double(ids.size()-1)/std::max(rounds,1)
-            <<",\"ms\":"<<sec*1000/std::max(rounds,1)<<",\"ids\":[";
-        for(size_t i=0;i<ids.size();++i)cout<<(i?",":"")<<ids[i];
-        cout<<"]}"<<std::endl;
+        int restored=0;
+        void report(double end=now()){
+            double sec=end-started;
+            int made=std::max(0,int(ids.size())-1);
+            size_t page=s.ranks[0]->page_bytes();
+            std::ostringstream line;
+            line<<"{"<<tag()<<"\"tp\":\""<<test.topology<<"\",\"mode\":\""<<test.mode<<"\",\"precision\":\""<<test.precision
+                <<"\",\"wire\":\""<<test.wire<<"\",\"prompt\":\""<<std::filesystem::path(test.path).filename().string()
+                <<"\",\"n\":"<<p<<",\"cached_tokens\":"<<cached<<",\"restored_tokens\":"<<restored
+                <<",\"parked\":"<<s.parked.count()<<",\"parked_mib\":"<<(s.parked.bytes(page)>>20)
+                <<",\"draft_tp\":"<<s.ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)
+                <<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
+                <<",\"tok_s\":"<<(sec>0?made/sec:0)<<",\"rounds\":"<<rounds<<",\"joint_rounds\":"<<joint
+                <<",\"tau\":"<<double(made)/std::max(rounds,1)<<",\"ms\":"<<sec*1000/std::max(rounds,1)<<",\"ids\":[";
+            for(size_t i=0;i<ids.size();++i)line<<(i?",":"")<<ids[i];
+            line<<"]}";
+            phase=finished;
+            s.say(line.str());
+        }
+        int joint=0;    // rounds shared with the other lane
+    };
+    void run(const Case& test){
+        if(getenv("GLIMMER_TEACHER"))return force(test);
+        Turn turn(*this,0,test);
+        turn.open();
+        while(turn.phase==Turn::prompting)turn.prompt();
+        while(turn.more())turn.round();
+        turn.finish();
+    }
+    // One drafted round for both lanes, from one read of the target's weights.
+    std::unique_ptr<Graph> shared;
+    const Turn* shared_by[2]{};
+    int shared_live[2]{};
+    void round_joint(Turn& a,Turn& b){
+        Turn* both[]={&a,&b};
+        bool stale=!shared;
+        for(int i=0;i<2;i++){
+            both[i]->grow();
+            stale|=shared_by[i]!=both[i]||shared_live[i]!=both[i]->live;
+        }
+        auto& r=*ranks[0];
+        if(stale){
+            for(int i=0;i<2;i++){
+                both[i]->reach();
+                shared_by[i]=both[i];shared_live[i]=both[i]->live;
+            }
+            r.capture(shared,[&]{r.round_joint(r.lanes[a.lane],r.lanes[b.lane]);});
+        }
+        CU(shared->replay(r.stream));
+        sync();
+        for(auto t:both){t->joint++;t->complete();}
+    }
+    // Requests from stdin on up to `lanes` conversations at a time.
+    void serve(int devices,int capacity){
+        struct Request {Case test;std::unique_ptr<Options> options;uint64_t id;bool tagged;};
+        std::mutex lock;
+        std::condition_variable wake;
+        std::deque<Request> queue;
+        std::map<uint64_t,bool> replies;    // id -> go on
+        bool closed=false;
+        std::thread input([&]{
+            string line;
+            while(read_stdio_line(std::cin,line)&&line!="QUIT"){
+                if(line.compare(0,4,"next")==0||line.compare(0,4,"stop")==0){
+                    uint64_t id=std::strtoull(line.c_str()+4,nullptr,10);
+                    std::lock_guard<std::mutex> hold(lock);
+                    auto known=replies.emplace(id,true).first;
+                    if(line[0]=='s')known->second=false;
+                    wake.notify_one();
+                    continue;
+                }
+                Request q{{std::to_string(devices),"graph",devices==1?"a8":"mix",devices==1?"fp32":"bf16","stdio",0},
+                          std::make_unique<Options>(),0,false};
+                q.tagged=request_id(line,q.id);
+                string tag=q.tagged?"\"id\":"+std::to_string(q.id)+",":"";
+                auto& o=*q.options;
+                if(!parse_request(line,capacity,V,q.test.ids,q.test.tokens,&o)){
+                    say("{"+tag+"\"error\":\"invalid ids, output budget, capacity or sampling options\"}");
+                    continue;
+                }
+                if(o.image_rows){
+                    // Acknowledge only validated requests before reading binary
+                    // data so rejected requests cannot desynchronize the pipe.
+                    o.image.resize(size_t(o.image_rows)*H);
+                    size_t bytes=o.image.size()*2;
+                    say("{"+tag+"\"image_bytes\":"+std::to_string(bytes)+"}");
+                    if(!std::cin.read(reinterpret_cast<char*>(o.image.data()),bytes))break;
+                }
+                // GLIMMER_SAMPLED_SPEC=1 keeps sampled requests on the drafted graph.
+                // It reproduces the serial path exactly; verified on one GPU only.
+                if(o.temperature>0&&!(devices==1&&env("GLIMMER_SAMPLED_SPEC",0)))q.test.mode="serial";
+                std::lock_guard<std::mutex> hold(lock);
+                queue.push_back(std::move(q));
+                wake.notify_one();
+            }
+            std::lock_guard<std::mutex> hold(lock);
+            closed=true;
+            wake.notify_one();
+        });
+        try{
+            schedule(lock,wake,queue,replies,closed);
+        }catch(const std::exception& e){
+            // The input thread may be blocked in a read: leave without it.
+            cerr<<"FAIL "<<e.what()<<std::endl;
+            std::_Exit(1);
+        }
+        input.join();
+    }
+    template<class Queue> void schedule(std::mutex& lock,std::condition_variable& wake,Queue& queue,
+                                        std::map<uint64_t,bool>& replies,bool& closed){
+        vector<std::unique_ptr<Turn>> turns(ranks[0]->lanes.size());
+        // Hold `lock`. Take the replies that have arrived.
+        auto listen=[&]{
+            for(auto& t:turns)if(t){
+                auto it=replies.find(t->id);
+                if(it!=replies.end()){
+                    if(!it->second)t->stopped=true;
+                    t->waiting=false;
+                    replies.erase(it);
+                }
+                if(closed){t->stopped=true;t->waiting=false;}
+            }
+        };
+        auto waits=[&]{return std::any_of(turns.begin(),turns.end(),[](auto& t){return t&&t->waiting;});};
+        double spent[2]{};      // on prompts and on decoding while both want the GPU
+        size_t previous=0;
+        while(true){
+            vector<Turn*> fresh;
+            {
+                std::unique_lock<std::mutex> hold(lock);
+                wake.wait(hold,[&]{
+                    listen();
+                    bool idle=true,room=false;
+                    for(auto& t:turns){
+                        if(!t)room=true;
+                        else if(!t->waiting)return true;
+                        else idle=false;
+                    }
+                    return (room&&!queue.empty())||(closed&&idle);
+                });
+                while(!closed&&!queue.empty()){
+                    vector<bool> free;
+                    for(auto& t:turns)free.push_back(!t);
+                    auto& q=queue.front();
+                    int lane=parked.pick(q.test.ids,q.options->image,free);
+                    if(lane<0)break;
+                    turns[lane]=std::make_unique<Turn>(*this,lane,std::move(q.test),std::move(q.options));
+                    turns[lane]->id=q.id;turns[lane]->tagged=q.tagged;
+                    fresh.push_back(turns[lane].get());
+                    queue.pop_front();
+                }
+                if(closed&&std::none_of(turns.begin(),turns.end(),[](auto& t){return bool(t);}))return;
+            }
+            for(auto t:fresh)t->open();
+            bool prompts=false,decodes=false;
+            for(auto& t:turns)if(t){
+                if(t->phase==Turn::decoding&&!t->waiting&&!t->more())t->finish();
+                if(t->phase==Turn::finished){
+                    std::lock_guard<std::mutex> hold(lock);
+                    replies.erase(t->id);
+                    for(int i=0;i<2;i++)if(shared_by[i]==t.get())shared.reset();
+                    t.reset();
+                }else(t->phase==Turn::prompting?prompts:decodes)=true;
+            }
+            if(!prompts&&!decodes)continue;
+            if(!prompts||!decodes)spent[0]=spent[1]=0;
+            double begin=now();
+            if(decodes&&(!prompts||spent[1]<=spent[0])){
+                // A client answers within a fraction of a millisecond. Give it a
+                // moment, so that rounds stay shared, but never stall on one.
+                if(waits()){
+                    std::unique_lock<std::mutex> hold(lock);
+                    wake.wait_for(hold,std::chrono::milliseconds(5),[&]{listen();return !waits();});
+                }
+                vector<Turn*> ready;
+                bool done=false;
+                for(auto& t:turns)if(t&&t->phase==Turn::decoding&&!t->waiting){
+                    if(t->more())ready.push_back(t.get());
+                    else done=true;
+                }
+                if(done)continue;
+                if(ready.size()==2&&ready[0]->shares()&&ready[1]->shares())round_joint(*ready[0],*ready[1]);
+                else for(auto t:ready)t->round();
+                if(!ready.empty()||!prompts){spent[1]+=now()-begin;continue;}
+            }
+            // Prompts take turns block by block.
+            for(size_t k=1;k<=turns.size();k++){
+                size_t i=(previous+k)%turns.size();
+                if(turns[i]&&turns[i]->phase==Turn::prompting){turns[i]->prompt();previous=i;break;}
+            }
+            spent[0]+=now()-begin;
+        }
     }
 };
 }
@@ -1196,17 +1519,17 @@ int main(int argc,char** argv){
         string path=setting("GLIMMER_CVEC",""),scale=setting("GLIMMER_CVEC_SCALE","1.0");
         string layers=setting("GLIMMER_CVEC_LAYERS","1:51");
         bool serve=false;
-        int devices=1,capacity=12288;
+        int devices=1,capacity=12288,slots=1;
         int pos=1;
         for(int i=1;i<argc;i++){
             string key=argv[i];
             if(key=="--serve-stdio")serve=true;
-            else if(key=="--gpus"||key=="--capacity"||key=="--max-context"){
+            else if(key=="--gpus"||key=="--capacity"||key=="--max-context"||key=="--slots"){
                 require(++i<argc,"missing "+key+" value");
                 size_t used=0;
                 int value=std::stoi(argv[i],&used);
                 require(used==strlen(argv[i]),"invalid "+key);
-                (key=="--gpus"?devices:capacity)=value;
+                (key=="--gpus"?devices:key=="--slots"?slots:capacity)=value;
             }else if(key=="--cvec"||key=="--cvec-scale"||key=="--cvec-layers"){
                 require(++i<argc && *argv[i],"missing "+key+" value");
                 (key=="--cvec"?path:key=="--cvec-scale"?scale:layers)=argv[i];
@@ -1216,7 +1539,7 @@ int main(int argc,char** argv){
         control.load(path,scale,layers);
         if(serve?argc!=2:(argc!=3&&argc!=8)){
             cerr<<"glimmer_runner MODEL_ROOT PLAN.txt | MODEL_ROOT 1|2|4|hybrid serial|graph|eager a8|mix|qad|a16 fp32|bf16 TOKENS IDS.json\n"
-                <<"glimmer_runner MODEL_ROOT --serve-stdio [--gpus 1|2|4] [--capacity N]\n"
+                <<"glimmer_runner MODEL_ROOT --serve-stdio [--gpus 1|2|4] [--capacity N] [--slots 1|2]\n"
                 <<"Options: [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST]\n";
             return 2;
         }
@@ -1224,6 +1547,7 @@ int main(int argc,char** argv){
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
             require(capacity>=32&&capacity<=1048576,"capacity must be in [32,1048576]");
+            require(slots==1||(slots==2&&devices==1),"two slots need one device");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
 #ifdef _WIN32
@@ -1250,31 +1574,9 @@ int main(int argc,char** argv){
         Weights wt(string(argv[1])+"/packed-int4",false),dr(string(argv[1])+"/packed-int4-assistant",true);
         cerr<<"verified weights in "<<now()-started<<" s\n";
         if(serve){
-            Session session(devices,false,wt,dr,capacity);
-            cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
-            string line;
-            while(read_stdio_line(std::cin,line)){
-                if(line=="QUIT")break;
-                Case request{std::to_string(devices),"graph",devices==1?"a8":"mix",
-                             devices==1?"fp32":"bf16","stdio",0};
-                Options options;
-                if(!parse_request(line,capacity,V,request.ids,request.tokens,&options)){
-                    cout<<"{\"error\":\"invalid ids, output budget, capacity or sampling options\"}"<<std::endl;
-                    continue;
-                }
-                if(options.image_rows){
-                    // Acknowledge only validated requests before reading binary
-                    // data so rejected requests cannot desynchronize the pipe.
-                    options.image.resize(size_t(options.image_rows)*H);
-                    size_t bytes=options.image.size()*2;
-                    cout<<"{\"image_bytes\":"<<bytes<<"}"<<std::endl;
-                    if(!std::cin.read(reinterpret_cast<char*>(options.image.data()),bytes))break;
-                }
-                // GLIMMER_SAMPLED_SPEC=1 keeps sampled requests on the drafted graph.
-                // It reproduces the serial path exactly; verified on one GPU only.
-                if(options.temperature>0&&!(devices==1&&env("GLIMMER_SAMPLED_SPEC",0)))request.mode="serial";
-                session.run(request,&options);
-            }
+            Session session(devices,false,wt,dr,capacity,slots);
+            session.say("{\"ready\":true,\"capacity\":"+std::to_string(capacity)+",\"slots\":"+std::to_string(slots)+"}");
+            session.serve(devices,capacity);
             return 0;
         }
         string prev;std::unique_ptr<Session> active;

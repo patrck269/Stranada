@@ -18,6 +18,8 @@ private:
     std::vector<uint64_t> keys,spare;
     std::vector<double> cdf;
 };
+// A request may start with {"id":N. Returns whether it does.
+bool request_id(const std::string& line,uint64_t& id);
 bool read_stdio_line(std::istream& in,std::string& line);
 bool parse_request(const std::string& line,int capacity,int vocab,
                    std::vector<int>& ids,int& tokens,Options* options=nullptr);

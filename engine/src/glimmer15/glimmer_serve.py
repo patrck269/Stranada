@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Chat with the packed INT4 target, image encoder and DFlash-2 assistant."""
 import argparse
+import itertools
 import json
 import os
+import queue
 import re
 import select
 import signal
@@ -88,12 +90,17 @@ class Runner:
         self.args = args
         self.format = ChatFormat(args.model_dir)
         self.defaults = default_sampling()
-        # One generation at a time; /health and /v1/models do not take it.
-        self.lock = threading.Lock()
+        # Generations at a time; /health and /v1/models do not take one.
+        self.slots = threading.Semaphore(args.slots)
+        self.vision_lock = threading.Lock()
+        self.send_lock = threading.Lock()
+        self.numbers = itertools.count(1)
+        self.calls = {}  # request id -> queue of the runner's rows, None once it is gone
+        self.gone = False
         self.log = open(args.log, "a", encoding="utf-8", buffering=1) if args.log else None
         self.vision = None
         cmd = [str(args.runner.resolve()), str(args.model_dir), "--serve-stdio",
-               "--gpus", str(args.gpus), "--capacity", str(args.capacity)]
+               "--gpus", str(args.gpus), "--capacity", str(args.capacity), "--slots", str(args.slots)]
         for flag in ("cvec", "cvec_scale", "cvec_layers"):
             value = getattr(args, flag)
             if value is not None:
@@ -101,17 +108,31 @@ class Runner:
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True, bufsize=1)
         try:
-            if not self.read().get("ready"):
+            if not json.loads(self.proc.stdout.readline() or "{}").get("ready"):
                 raise RuntimeError("runner failed to initialize")
         except BaseException:
             self.close()
             raise
+        self.reader = threading.Thread(target=self.deliver, daemon=True)
+        self.reader.start()
 
-    def read(self):
-        line = self.proc.stdout.readline()
-        if not line:
-            raise RuntimeError("runner exited")
-        return json.loads(line)
+    def deliver(self):
+        """Hand every row to the request it belongs to."""
+        try:
+            for line in self.proc.stdout:
+                row = json.loads(line)
+                call = self.calls.get(row.get("id"))
+                if call:
+                    call.put(row)
+        finally:
+            self.gone = True
+            for call in list(self.calls.values()):
+                call.put(None)
+
+    def send(self, line):
+        with self.send_lock:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
 
     def close(self):
         try:
@@ -128,6 +149,8 @@ class Runner:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
+        if hasattr(self, "reader"):
+            self.reader.join(timeout=10)
         self.proc.stdout.close()
         if self.log:
             self.log.close()
@@ -135,6 +158,86 @@ class Runner:
     def note(self, text):
         if self.log:
             self.log.write(f"{datetime.now().isoformat(timespec='seconds')} {text}\n")
+
+    def generate(self, params, payload, channels, decoder, chunk, alive, prompt, sampled):
+        number = next(self.numbers)
+        rows = self.calls[number] = queue.Queue()
+        stopped = False
+
+        def stop():
+            nonlocal stopped
+            stopped = True
+            self.send(f"stop {number}")
+
+        def read():
+            while True:
+                try:
+                    row = rows.get(timeout=0.5)
+                except queue.Empty:
+                    # A long prompt has no rows to answer; a client can leave meanwhile.
+                    if not stopped and not alive():
+                        stop()
+                    continue
+                if row is None:
+                    raise RuntimeError("runner exited")
+                return row
+
+        try:
+            if self.gone:
+                raise RuntimeError("runner exited")
+            # The id comes first, so that the runner can name the request in any error.
+            line = json.dumps(dict(id=number, **params), allow_nan=False)
+            if payload is None:
+                self.send(line)
+                row = read()
+            else:
+                # Nothing may come between the request and its image rows.
+                with self.send_lock:
+                    self.proc.stdin.write(line + "\n")
+                    self.proc.stdin.flush()
+                    row = rows.get()
+                    if row and "error" not in row:
+                        if row.get("image_bytes") != len(payload):
+                            self.proc.kill()
+                            raise RuntimeError("incompatible image protocol")
+                        self.proc.stdin.buffer.write(payload)
+                        self.proc.stdin.buffer.flush()
+                if row is None:
+                    raise RuntimeError("runner exited")
+                if "error" not in row:
+                    row = read()
+            if "error" in row:
+                fail(row["error"])
+            # Always drain the current response on disconnect or malformed output:
+            # its slot is free only after the last row.
+            message, finish = None, "cancelled"
+            try:
+                chunk({"role": "assistant"})
+                while "delta" in row:
+                    text = "".join(decoder.step(self.format.tok, i) or "" for i in row["delta"])
+                    channels.feed(text)
+                    if stopped or (not channels.stopped and not alive()):
+                        break
+                    self.send(f"{'stop' if channels.stopped else 'next'} {number}")
+                    row = read()
+                if "delta" not in row and not stopped:
+                    message, finish = channels.finish()
+            except ValueError:
+                finish = "error"
+                raise
+            finally:
+                while "delta" in row and self.proc.poll() is None:
+                    self.send(f"stop {number}")
+                    row = read()
+                self.note(f"request prompt={prompt} cached={row.get('cached_tokens')} "
+                          f"restored={row.get('restored_tokens')} parked={row.get('parked')} "
+                          f"completion={len(row.get('ids', ()))} tok_s={row.get('tok_s', 0):.1f} "
+                          f"joint={row.get('joint_rounds')}/{row.get('rounds')} "
+                          f"mode={'sampled' if sampled else 'greedy'} finish={finish} "
+                          f"wall_s={row.get('wall_s', 0):.2f}")
+            return row, message, finish
+        finally:
+            del self.calls[number]
 
     def complete(self, request, send=None, alive=lambda: True, *, body_size=0):
         if not isinstance(request, dict):
@@ -179,10 +282,11 @@ class Runner:
         if not urls and body_size > max(1 << 20, self.args.capacity * 16):
             fail("text request too large for this context")
         if urls:
-            if self.vision is None:
-                from glimmer_vision import Vision
-                self.vision = Vision(self.args.model_dir, self.args.vision_device)
-            ids, images = self.vision.prepare(ids, urls, self.format.tok)
+            with self.vision_lock:
+                if self.vision is None:
+                    from glimmer_vision import Vision
+                    self.vision = Vision(self.args.model_dir, self.args.vision_device)
+                ids, images = self.vision.prepare(ids, urls, self.format.tok)
         # A client's budget is an upper bound: serve what the runner and the context can hold.
         limit = min(limit, MAX_OUTPUT, self.args.capacity - len(ids) - 16)
         if limit < 1:
@@ -208,50 +312,17 @@ class Runner:
 
         channels = Channels(policy, chunk)
         decoder = DecodeStream(skip_special_tokens=False)
-        if urls:
-            params["image_rows"] = sum(h * w for _, _, (h, w) in images)
-            payload, vision_stats = self.vision.features(images)
-            if len(payload) != params["image_rows"] * 6656 * 2:
-                raise RuntimeError("unexpected image embedding size")
-        if not alive():
-            raise ConnectionAbortedError("client left before generation")
-        self.proc.stdin.write(json.dumps(params, allow_nan=False) + "\n")
-        row = self.read()
-        if "error" in row:
-            fail(row["error"])
-        if urls:
-            if row.get("image_bytes") != len(payload):
-                self.proc.kill()
-                raise RuntimeError("incompatible image protocol")
-            self.proc.stdin.buffer.write(payload)
-            self.proc.stdin.buffer.flush()
-            row = self.read()
-        # Always drain the current response on disconnect or malformed output.
-        # A subsequent client must never consume the previous turn's IDs.
-        finish = "cancelled"
-        try:
-            chunk({"role": "assistant"})
-            while "delta" in row:
-                text = "".join(decoder.step(self.format.tok, i) or "" for i in row["delta"])
-                channels.feed(text)
-                if not channels.stopped and not alive():
-                    break
-                self.proc.stdin.write("stop\n" if channels.stopped else "next\n")
-                row = self.read()
-            if "delta" not in row:
-                message, finish = channels.finish()
-        except ValueError:
-            finish = "error"
-            raise
-        finally:
-            while "delta" in row and self.proc.poll() is None:
-                self.proc.stdin.write("stop\n")
-                row = self.read()
-            self.note(f"request prompt={len(ids)} cached={row.get('cached_tokens')} "
-                      f"restored={row.get('restored_tokens')} parked={row.get('parked')} "
-                      f"completion={len(row.get('ids', ()))} tok_s={row.get('tok_s', 0):.1f} "
-                      f"mode={'sampled' if sampled else 'greedy'} finish={finish} "
-                      f"wall_s={row.get('wall_s', 0):.2f}")
+        payload = None
+        with self.slots:
+            if urls:
+                params["image_rows"] = sum(h * w for _, _, (h, w) in images)
+                with self.vision_lock:
+                    payload, vision_stats = self.vision.features(images)
+                if len(payload) != params["image_rows"] * 6656 * 2:
+                    raise RuntimeError("unexpected image embedding size")
+            if not alive():
+                raise ConnectionAbortedError("client left before generation")
+            row, message, finish = self.generate(params, payload, channels, decoder, chunk, alive, len(ids), sampled)
         if finish == "cancelled":
             raise ConnectionAbortedError("client disconnected; generation cancelled")
         output = row.pop("ids")
@@ -276,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             super().handle()
         except ConnectionError:
-            # A client can leave while queued behind another completion.
+            # A client can leave while queued behind other completions.
             self.close_connection = True
 
     def setup(self):
@@ -337,8 +408,7 @@ class Handler(BaseHTTPRequestHandler):
             if size > 128 << 20:
                 fail("expected a request up to 128 MiB")
             request = json.loads(self.rfile.read(size))
-            with self.server.runner.lock:
-                result = self.server.runner.complete(request, event, self.alive, body_size=size)
+            result = self.server.runner.complete(request, event, self.alive, body_size=size)
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
@@ -393,6 +463,8 @@ def main():
     parser.add_argument("--vision-preload", action="store_true",
                         help="load the image encoder at startup and keep its working memory")
     parser.add_argument("--capacity", "--max-context", type=int, default=12288)
+    parser.add_argument("--slots", type=int, choices=(1, 2), default=1,
+                        help="conversations that generate at the same time, each with the full capacity")
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
     parser.add_argument("--cvec", type=Path)

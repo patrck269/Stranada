@@ -45,6 +45,19 @@ first token. Statistics exclude the initial weight load. Invalid input
 returns an error object. An inference failure exits the process. Diagnostics
 go to stderr. Send a line containing `QUIT` between requests or close stdin to release all ranks.
 
+A request may start with a number, `{"id":7,"ids":...`. Every line about it
+then carries `"id":7`, and replies name it: `next 7`, `stop 7`. With
+`--slots 2` (one GPU) two requests run at the same time, each with the full
+`--capacity`; further ones wait in order, and every request needs an id. The
+runner reads stdin while it generates. When both slots decode, one pass of the
+target serves both (`joint_rounds`): on an RTX 3090 about 1.2 to 1.3 times the
+speed of taking turns. While one slot still reads its prompt, the GPU time is
+split evenly between them. Neither changes a token: each reply equals the one
+the request gets alone. A client that answers slowly delays only its own slot.
+`stop` also ends a request whose prompt is still being read; the final line
+then has no ids, and the part already read is kept for a retry. A second slot
+costs its global KV (4160 bytes per position) plus about 150 MiB.
+
 Use 1 to 16384 output tokens. Input length plus the output budget plus
 16 speculative slots must fit the configured capacity. Use `--capacity`
 or `--max-context` (32 to 1048576, default 12288). Above 32768 the runner uses
@@ -66,6 +79,8 @@ On one rank with the default 512-row prefill and 256-token chunks, global KV
 uses 4160 bytes per capacity slot (13 layers, two heads, K and V, 80 bytes
 each). The attention workspace uses 8519680 bytes per split (512 rows, 32
 heads, 520 bytes per partial), with `ceil(max(capacity, 2432) / 256)` splits.
+With `GLIMMER_PREFILL=128` and more than 32768 positions it holds 32 rows, and
+contexts that need more take the rows of a block in turns.
 At capacities up to 32768 the decoded K/V buffers also use 1024 bytes per slot.
 The prompt ID buffer adds four bytes per slot. These figures exclude the
 weights, fixed rings, other scratch, graphs and the optional image encoder.
@@ -119,7 +134,7 @@ supports `low`, `medium`, `high` and `xhigh`. Recipient priming implements
 `enable_thinking`. Self messages become `reasoning_content`, commentary and
 user messages become `content`, and ATEM invocations become `tool_calls`.
 The frontend accepts auto, none, required and named tool choices. It
-serializes requests and can stream SSE deltas while the model runs. See
+runs `--slots` requests at a time, queues the rest and can stream SSE deltas while the model runs. See
 the [HTTP examples](../../../../README.md#local-openai-compatible-api).
 
 ## Image prefill

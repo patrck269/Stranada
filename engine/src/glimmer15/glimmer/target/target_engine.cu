@@ -68,11 +68,28 @@ __global__ void project_row(B* res,const float* direction,float scale,
     }
     emit(x,hidden,out,z);
 }
+__global__ void offset_rows(int *dst,const int *src,int skip){*dst=*src+skip;}
 void Engine::shadow(int m,cudaStream_t s) {
-    begin(w.state,m,c.bucket,s);
+    auto one=part();
+    pass(&one,1,m,s);
+}
+void Engine::shadow(Engine &a,Engine &b,cudaStream_t s) {
+    const Part two[]={a.part(),b.part()};
+    a.pass(two,2,16,s);
+}
+void Engine::pass(const Part *parts,int count,int rows,cudaStream_t s) {
+    const int m=count*rows;
+    for(int k=0;k<count;k++)begin(parts[k].state,rows,parts[k].bucket,s);
     w.z.phase=0;
     Quant none{};
     const bool no_row=c.no_row_quant&&!(c.wide_a8&&m>128);
+    auto from=[](Quant z,int row,int width){
+        if(z.a)z.a+=size_t(row)*width;
+        if(z.scale)z.scale+=row;
+        if(z.sum)z.sum+=row*((width+z.phase+255)/256);
+        if(z.amax)z.amax+=row;
+        return z;
+    };
     auto normalize=[&](Op op,const B* post,const B* pre,bool last){
         auto q=c.no_quant?none:w.z;
         if(!linear.sum_norm(op,m,w,post,pre,q,last,s))
@@ -81,17 +98,31 @@ void Engine::shadow(int m,cudaStream_t s) {
     norm(m,w.res,nullptr,nullptr,c.layers[0].input,w.x,c.no_quant?none:w.z,false,s);
     for(int i=0;i<52;i++) {
         auto a=c.layers[i];
-        Cache kv{w.keys[i],w.values[i],&w.state->pos,c.bucket,c.heads,i%4==3,&w.state->error};
         linear.project(Op::qkvg,i,m,hidden,w,s);
         linear.mark("attn");
         bool tp=c.heads<32;
         Quant local{};
         local.amax=w.z.amax;
         Quant z=no_row?none:(tp?local:w.z);
-        if(m>128)prefill_attention(kv,m,c.chunk,w,z,s);
-        else{
-            prepare(kv,m,w.q,w.k,w.v,s);
-            attention(kv,m,c.chunk,w.q,w.gate,w.x,w.partial,z,s);
+        const int width=c.heads*128;
+        for(int k=0;k<count;k++){
+            auto& p=parts[k];
+            Cache kv{p.keys[i],p.values[i],&p.state->pos,p.bucket,c.heads,i%4==3,&p.state->error};
+            if(rows>128){prefill_attention(kv,rows,c.chunk,w,z,s);continue;}
+            int first=k*rows;
+            prepare(kv,rows,w.q+first*width,w.k+first*kv.kv()*128,w.v+first*kv.kv()*128,s);
+            // Long contexts: as many rows at a time as the split workspace holds.
+            int step=rows;
+            if(c.partials)while(step>16&&size_t(step)*c.heads*splits(kv,c.chunk)>c.partials)step/=2;
+            for(int r=0;r<rows;r+=step){
+                auto view=kv;
+                if(r){
+                    offset_rows<<<1,1,0,s>>>(w.cursor,kv.pos,r);
+                    view.pos=w.cursor;
+                }
+                int at=(first+r)*width;
+                attention(view,step,c.chunk,w.q+at,w.gate+at,w.x+at,w.partial,from(z,first+r,width),s);
+            }
         }
         linear.mark("verify");
         if(tp&&!no_row) {
@@ -122,13 +153,19 @@ void Engine::shadow(int m,cudaStream_t s) {
         if(c.directions && i>=c.first && i<=c.last)
             project_row<<<m,512,0,s>>>(w.res,c.directions+(i-1)*hidden,c.scale,
                                        gain,w.x,c.no_quant?none:w.z,last);
-        if(i%12==1) {
-            auto e=cudaMemcpyAsync(w.taps+(i/12)*(m>16?m:16)*hidden,w.res,m*hidden*sizeof(B),
-                                   cudaMemcpyDeviceToDevice,s);
+        if(i%12==1)for(int k=0;k<count;k++){
+            auto e=cudaMemcpyAsync(parts[k].taps+(i/12)*(rows>16?rows:16)*hidden,w.res+k*rows*hidden,
+                                   rows*hidden*sizeof(B),cudaMemcpyDeviceToDevice,s);
             if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
         }
     }
-    linear.project(Op::head,52,m,hidden,w,s);
+    if(count==1){linear.project(Op::head,52,m,hidden,w,s);return;}
+    for(int k=0;k<count;k++){
+        auto view=w;
+        view.x+=k*rows*hidden;view.z=from(w.z,k*rows,hidden);
+        linear.part(k);
+        linear.project(Op::head,52,rows,hidden,view,s);
+    }
 }
 void Engine::commit(const int *k,cudaStream_t s) {finish(w.state,0,k,false,s);}
 void Engine::commit(int k,cudaStream_t s) {finish(w.state,k,nullptr,false,s);}

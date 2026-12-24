@@ -155,12 +155,12 @@ void norm(int m,B *res,const B *branch,const B *post,const B *pre,B *out,
           Quant z,bool final,cudaStream_t s) {
     static const bool ordered=std::getenv("GLIMMER_STRICT_FP32")!=nullptr;
     if(ordered)residual_norm<true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
-    else if(m<=16&&branch&&post&&pre&&z.a&&!z.phase)
+    else if(m<=32&&branch&&post&&pre&&z.a&&!z.phase)
         residual_norm<false,true><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
     else residual_norm<false><<<m,512,0,s>>>(res,branch,post,pre,out,z,final);
 }
 void quantize_local(int m,int w,const B *x,Quant z,cudaStream_t s) {
-    if(m<=16&&w==19968&&z.a&&!z.phase){
+    if(m<=32&&w==19968&&z.a&&!z.phase){
         local_ffn<<<m,1024,0,s>>>(x,z);
         return;
     }

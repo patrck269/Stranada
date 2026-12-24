@@ -122,7 +122,7 @@ void bench_rows(Rank& r){
     }
     auto gain=r.cfg.layers[1];
     for(int rows:{16,32}){
-        cout<<"norm,"<<rows<<","<<time([&]{t::norm(rows,z.res,z.branch,gain.post_attn,gain.pre_ffn,z.taps,z.z,false,st);})<<",,\n";
+        cout<<"norm,"<<rows<<","<<time([&]{t::norm(rows,z.res,z.branch,gain.post_attn,gain.pre_ffn,z.up,z.z,false,st);})<<",,\n";
         cout<<"quant,"<<rows<<","<<time([&]{t::quantize_local(rows,I,z.x,z.z,st);})<<",,"<<std::endl;
     }
     cudaEventDestroy(begin);cudaEventDestroy(end);

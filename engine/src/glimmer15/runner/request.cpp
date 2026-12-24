@@ -2,6 +2,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <istream>
 #include <numeric>
@@ -11,6 +12,15 @@ namespace glimmer {
 bool read_stdio_line(std::istream& in,std::string& line) {
     if(!std::getline(in,line))return false;
     if(!line.empty()&&line.back()=='\r')line.pop_back();
+    return true;
+}
+
+bool request_id(const std::string& line,uint64_t& id) {
+    size_t at=line.find_first_not_of(" ",1);
+    if(line.empty()||line[0]!='{'||at==std::string::npos||line.compare(at,5,"\"id\":"))return false;
+    at=line.find_first_not_of(" ",at+5);
+    if(at==std::string::npos||line[at]<'0'||line[at]>'9')return false;
+    id=std::strtoull(line.c_str()+at,nullptr,10);
     return true;
 }
 
@@ -25,7 +35,7 @@ bool parse_request(const std::string& line,int capacity,int vocab,
         *options=Options{};
         auto& o=*options;
         for(auto& [key,v]:j.items()){
-            if(key=="ids" || key=="max_tokens")continue;
+            if(key=="ids" || key=="max_tokens" || (key=="id" && v.is_number_unsigned()))continue;
             if(key=="stream" && v.is_boolean())o.stream=v;
             else if(key=="feedback" && v.is_boolean())o.feedback=v;
             else if(key=="reuse" && v.is_boolean())o.reuse=v;

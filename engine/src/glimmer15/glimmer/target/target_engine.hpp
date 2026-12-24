@@ -13,6 +13,7 @@ struct Config {
     float scale=1;
     int first=1,last=51;
     bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false;
+    size_t partials=0; // entries in Workspace::partial. 0: enough for every row
 };
 // State starts zeroed, or pos set to valid committed prefix length. Sticky
 // error invalidates outputs until reset. Never interleave streams per state.
@@ -40,6 +41,8 @@ enum class Op { qkvg,o,gate_up,down,head };
 // MAX must update all row maxima in-place (attention or FFN communicator).
 struct Linear {
     virtual void mark(const char*) {}
+    // Head projections that follow belong to this part of a joint pass.
+    virtual void part(int) {}
     virtual ~Linear()=default;
     virtual void project(Op,int layer,int rows,int width,Workspace&,cudaStream_t)=0;
     // True when the adapter consumed the partial FP32 row and performed
@@ -51,10 +54,17 @@ class Engine {
     Config c;
     Workspace w;
     Linear &linear;
+    struct Part { State *state; void *const *keys,*const *values; B *taps; int bucket; };
+    Part part()const { return {w.state,w.keys,w.values,w.taps,c.bucket}; }
+    void pass(const Part*,int parts,int rows,cudaStream_t);
 public:
     Engine(Config,Workspace,Linear&); // initialize outside capture
     // Caller supplies normalized embeddings in res. One shadow at a time.
     void shadow(int rows,cudaStream_t);
+    // Two sequences with 16 rows each, a's in res[0..15] and b's in res[16..31].
+    // Both engines share every Workspace array except state, keys, values and
+    // taps. The result is bit-identical to two shadows.
+    static void shadow(Engine &a,Engine &b,cudaStream_t);
     // k = accepted guesses, plus one implicit anchor. Device k for graph replay.
     void commit(const int *k,cudaStream_t);
     void commit(int k,cudaStream_t);

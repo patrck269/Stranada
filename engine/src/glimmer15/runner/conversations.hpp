@@ -7,8 +7,8 @@
 #include <vector>
 
 namespace glimmer {
-// Prompts whose KV is complete in host memory. The latest one also has its
-// global rows on the card. Pages are per rank and shared between prompts
+// Prompts whose KV is complete in host memory. The latest one of each lane
+// also has its global rows on the card. Pages are per rank and shared between prompts
 // with a common prefix; a writer copies a shared page first.
 class Conversations {
 public:
@@ -19,13 +19,25 @@ public:
     static constexpr int small=1024;
     struct Match {
         int cached=0;   // rows of the new prompt that need no prefill
-        int on_card=0;  // of those, rows the global KV already holds
+        int on_card=0;  // of those, rows the lane's global KV already holds
         Pages pages;    // per rank, covering `cached`
     };
-    explicit Conversations(size_t limit):limit(limit){}
+    explicit Conversations(size_t limit,int lanes=1):limit(limit),cards(lanes){}
 
-    Match open(const std::vector<int>& ids,const std::vector<uint16_t>& image,bool reuse){
+    // The free lane that needs the shortest upload, else the longest unused one.
+    int pick(const std::vector<int>& ids,const std::vector<uint16_t>& image,const std::vector<bool>& free)const{
+        int lane=-1,rows=0;
+        for(int i=0;i<int(cards.size());i++)if(free[i]){
+            int n=cards[i]?common(*cards[i],ids,image):0;
+            bool older=lane>=0&&(!cards[i]||(cards[lane]&&cards[i]->used<cards[lane]->used));
+            if(lane<0||n>rows||(n==rows&&older)){lane=i;rows=n;}
+        }
+        return lane;
+    }
+
+    Match open(int lane,const std::vector<int>& ids,const std::vector<uint16_t>& image,bool reuse){
         Match result;
+        auto& card=cards[lane];
         Entry* best=nullptr;
         if(reuse)for(auto& e:entries){
             if(e->pages.empty())continue;
@@ -41,12 +53,13 @@ public:
             best->used=++clock;
             if(!fork)erase(best);
         }
-        // A short prompt is kept only while it is the latest one.
+        // A short prompt is kept only while it is its lane's latest one.
         if(card&&int(card->ids.size())<small)erase(card.get());
         return result;
     }
     // The finished prompt. Empty pages: not reusable, but it owns the card.
-    void close(const std::vector<int>& ids,std::vector<uint16_t> image,Pages pages){
+    void close(int lane,const std::vector<int>& ids,std::vector<uint16_t> image,Pages pages){
+        auto& card=cards[lane];
         card=std::make_shared<Entry>();
         card->ids=ids;card->image=std::move(image);card->pages=std::move(pages);card->used=++clock;
         if(!card->pages.empty())entries.push_back(card);
@@ -82,7 +95,7 @@ private:
     size_t limit;
     uint64_t clock=0;
     std::vector<std::shared_ptr<Entry>> entries;
-    std::shared_ptr<Entry> card;    // its ids describe the global KV on the card
+    std::vector<std::shared_ptr<Entry>> cards;  // per lane: whose rows its global KV holds
 
     // At least one row always runs, to recover the next-token scores.
     static int common(const Entry& e,const std::vector<int>& ids,const std::vector<uint16_t>& image){
